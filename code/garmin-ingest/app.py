@@ -1,4 +1,5 @@
 import hashlib
+import json
 import hmac
 import logging
 import os
@@ -15,6 +16,7 @@ import streamlit as st
 from garmin_ingest.analytics import analyze
 from garmin_ingest import context as context_mod
 from garmin_ingest.recommend import recommend
+import coach_store
 
 # get pathname
 APP_DIR = Path(__file__).resolve().parent 
@@ -363,7 +365,7 @@ def _start_session(user: dict) -> None:
 
 # log in page
 def render_login() -> None:
-    st.title("Fitness Training Platform")
+    st.title("Relay!")
     _, col, _ = st.columns([1, 2, 1])
     with col:
         tab_login, tab_signup = st.tabs(["Log in", "Create account"])
@@ -497,7 +499,7 @@ def render_workout_stats(w: dict) -> None:
 
 # main page once logged in
 def main():
-    st.set_page_config(page_title="Fitness Training Platform", layout="wide")
+    st.set_page_config(page_title="Relay!", page_icon="🏃", layout="wide")
     seed_users(PEOPLE)
 
     user = st.session_state.get("user")
@@ -505,7 +507,7 @@ def main():
         render_login()
         return
 
-    st.sidebar.title("Fitness Training Platform")
+    st.sidebar.title("Relay!")
     st.sidebar.caption(f"Signed in as **{user['name']}**")
     if st.session_state.get("sync_msg"):
         st.sidebar.caption(st.session_state["sync_msg"])
@@ -665,14 +667,171 @@ def render_client_portal(client_name: str, trainer_name: str):
         else:
             st.info("Workout history will appear here once workout data is connected.")
     elif view == "AI Coach Chat":
-        st.subheader(f"Chat with {trainer_name}'s AI Coach")
-        st.info(
-            "Chat with your AI coach!"
-        )
-        #st.caption("No AI response is generated or simulated in this placeholder.")
-        st.chat_input("Ask your AI coach a question...", disabled=True, key=f"ai_chat_input_{client_name}")
+        render_ai_coach_chat(client_name, db_path)
     elif view == "Message Trainer":
         render_direct_messages(trainer_name, client_name, client_name)
+
+# RAG integration: lazily load the embedding model and FAISS index once.
+@st.cache_resource(show_spinner="Loading AI coaching knowledge base...")
+def _rag_engine():
+    import sys
+    rag_root = APP_DIR.parent.parent / "fitness_rag_starter"
+    if not (rag_root / "rag_service.py").is_file():
+        raise FileNotFoundError(f"RAG service missing at {rag_root / 'rag_service.py'}")
+    if str(rag_root) not in sys.path:
+        sys.path.insert(0, str(rag_root))
+    from rag_service import FitnessRAG
+    return FitnessRAG()
+
+
+def _show_sources(sources):
+    if sources:
+        with st.expander("Research sources"):
+            seen = set()
+            for src in sources:
+                identity = (src.get("title"), src.get("url"))
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                title = src.get("title", "Research")
+                url = src.get("url", "")
+                if url.startswith(("https://", "http://")):
+                    st.markdown(f"- [{title}]({url})")
+                else:
+                    st.write(title)
+
+
+def render_ai_coach_chat(client_name: str, db_path: Optional[str]):
+    st.subheader("AI Fitness Coach")
+    st.caption("Immediate AI guidance, with optional updates from your assigned trainer")
+    if not db_path:
+        st.warning("No Garmin database is configured for this client.")
+        return
+    # Persist conversations in SQLite, not only Streamlit session state.
+    exchanges = coach_store.list_client(client_name)
+    unseen = coach_store.unseen_count(client_name)
+    if unseen:
+        st.info(f"You have {unseen} updated coaching recommendation(s) from your trainer.")
+    trainer = next((t for t, clients in get_roster().items() if client_name in clients), None)
+    for item in exchanges:
+        with st.chat_message("user"):
+            st.markdown(item["question"])
+        with st.chat_message("assistant"):
+            st.markdown(item["ai_answer"])
+            st.caption("AI-generated guidance")
+            _show_sources(__import__('json').loads(item["sources_json"]))
+            if item["edited_answer"]:
+                st.success(f"Trainer update from {item['edited_by']}")
+                st.markdown(item["edited_answer"])
+                st.caption(f"Published {item['edited_at']}")
+    if unseen:
+        coach_store.mark_seen(client_name)
+    question = st.chat_input("Ask about workouts, recovery, or training...", key=f"ai_chat_input_{client_name}")
+    if not question:
+        return
+    with st.chat_message("user"):
+        st.markdown(question)
+    with st.chat_message("assistant"):
+        with st.spinner("Preparing your recommendation..."):
+            try:
+                engine = _rag_engine()
+                from rag_service import athlete_context_for_db
+                athlete = athlete_context_for_db(db_path, context_mod)
+                history = []
+                for e in exchanges[-3:]:
+                    history.extend([{'role':'user','content':e['question']},
+                                    {'role':'assistant','content':e['edited_answer'] or e['ai_answer']}])
+                approved = coach_store.notes(trainer, approved_only=True) if trainer else []
+                result = engine.answer(question, athlete, history=history, trainer_notes=approved)
+                coach_store.add(client_name, trainer or '', question, result['answer'], result['sources'])
+            except Exception as exc:
+                logging.exception("AI coach failed for %s", client_name)
+                st.error("AI coach is temporarily unavailable. Your question was not saved.")
+                st.caption(f"Technical details: {type(exc).__name__}: {exc}")
+                return
+        st.markdown(result['answer'])
+        st.caption("AI-generated guidance")
+        _show_sources(result['sources'])
+        if result.get('trainer_sources'):
+            with st.expander("Trainer guidance used"):
+                for note in result['trainer_sources']:
+                    st.write(f"• {note['title']}")
+    st.rerun()
+
+
+def render_ai_review(trainer_name, client_name):
+    st.subheader("AI Coaching Review")
+    st.caption("Clients receive AI replies immediately. Publishing an edit adds a trainer update to their chat.")
+    if not is_coach_of(trainer_name, client_name):
+        st.error("You cannot review another trainer's client.")
+        return
+    records = coach_store.list_trainer(trainer_name, client_name)
+    if not records:
+        st.info("No AI questions from this client yet.")
+    filter_choice = st.selectbox("Filter AI conversations", ["All", "Needs review", "Reviewed", "Updated"],
+                                 key=f"ai_review_filter_{trainer_name}_{client_name}")
+    if filter_choice != "All":
+        def review_status(r):
+            return "Updated" if r['edited_at'] else "Reviewed" if r['reviewed_at'] else "Needs review"
+        records = [r for r in records if review_status(r) == filter_choice]
+    st.caption(f"Showing {len(records)} conversation(s)")
+    for rec in records:
+        status = "Updated" if rec['edited_at'] else "Reviewed" if rec['reviewed_at'] else "Needs review"
+        with st.expander(f"#{rec['id']} · {status} · {rec['question'][:75]}"):
+            st.markdown("**Client question**")
+            st.write(rec['question'])
+            st.markdown("**Original AI response**")
+            st.write(rec['ai_answer'])
+            _show_sources(__import__('json').loads(rec['sources_json']))
+            key=f"coach_edit_{rec['id']}"
+            edited=st.text_area("Trainer update (optional)", value=rec['edited_answer'] or rec['ai_answer'],
+                                height=160, key=key)
+            left,right=st.columns(2)
+            if left.button("Mark reviewed",key=f"review_{rec['id']}"):
+                coach_store.mark_reviewed(rec['id'],trainer_name)
+                st.rerun()
+            if right.button("Publish update to client",key=f"publish_{rec['id']}"):
+                coach_store.publish(rec['id'],trainer_name,edited)
+                st.rerun()
+
+
+def render_trainer_knowledge(trainer_name):
+    st.subheader("Trainer Knowledge Base")
+    st.caption("Upload coaching notes for review. Approved notes inform future AI answers for this trainer's clients.")
+    uploaded=st.file_uploader("Upload TXT, MD, or PDF",type=['txt','md','pdf'],key=f"notes_{trainer_name}")
+    if uploaded is not None and st.button("Stage document for approval",key=f"stage_{trainer_name}"):
+        try:
+            raw=uploaded.getvalue()
+            if len(raw)>2_000_000:
+                raise ValueError("Document exceeds the 2 MB demo limit.")
+            if uploaded.name.lower().endswith('.pdf'):
+                from pypdf import PdfReader
+                import io
+                reader=PdfReader(io.BytesIO(raw))
+                content='\n'.join(page.extract_text() or '' for page in reader.pages[:30])
+            else:
+                content=raw.decode('utf-8')
+            if not content.strip():
+                raise ValueError("No extractable text found.")
+            coach_store.add_note(trainer_name, uploaded.name, content[:12000])
+            st.success("Document staged. Approve it below before the AI can use it.")
+        except Exception as exc:
+            st.error(f"Could not stage document: {exc}")
+    for n in coach_store.notes(trainer_name):
+        with st.expander(f"{'Approved' if n['approved'] else 'Pending'} · {n['title']} · #{n['id']}"):
+            st.text(n['content'][:1500])
+            left, right = st.columns(2)
+            if not n['approved'] and left.button("Approve for AI use",key=f"approve_note_{n['id']}"):
+                coach_store.set_note_approval(n['id'], trainer_name, True)
+                st.rerun()
+            if n['approved'] and left.button("Deactivate",key=f"deactivate_note_{n['id']}"):
+                coach_store.set_note_approval(n['id'], trainer_name, False)
+                st.rerun()
+            if right.button("Delete document",key=f"delete_note_{n['id']}"):
+                coach_store.delete_note(n['id'], trainer_name)
+                st.rerun()
+    st.caption("Approved trainer notes are retrieved by question relevance, separately from the research FAISS index.")
+
 
 # display trainer portal
 def render_trainer_dashboard(trainer_name: str, roster: dict):
@@ -714,7 +873,7 @@ def render_trainer_dashboard(trainer_name: str, roster: dict):
     )
     st.session_state[active_key] = selected
     page = st.sidebar.radio(
-        "Trainer Navigation", ["Review Workouts", "Workout History", "Client Messages", "AI / Knowledge Base"],
+        "Trainer Navigation", ["Review Workouts", "Workout History", "Client Messages", "AI Coaching Review", "AI / Knowledge Base"],
         key=f"trainer_page_{trainer_name}",
     )
 
@@ -722,13 +881,10 @@ def render_trainer_dashboard(trainer_name: str, roster: dict):
     st.subheader(f"Client: {selected}")
     if page == "Client Messages":
         render_direct_messages(trainer_name, selected, trainer_name)
+    elif page == "AI Coaching Review":
+        render_ai_review(trainer_name, selected)
     elif page == "AI / Knowledge Base":
-        st.subheader("Digital Clone Knowledge Base")
-        st.info(
-            "Upload your files here!"
-        )
-        st.file_uploader("Trainer coaching materials", type=["pdf", "txt", "docx"],
-                         disabled=True, key=f"trainer_knowledge_upload_{trainer_name}")
+        render_trainer_knowledge(trainer_name)
     elif page == "Workout History":
         if not db_path:
             st.info("No workouts synced for this client yet.")

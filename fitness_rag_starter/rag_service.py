@@ -1,0 +1,161 @@
+"""Reusable, client-scoped RAG inference for the EE542 Streamlit application."""
+import json
+import os
+import sqlite3
+import re
+import logging
+from datetime import datetime
+from pathlib import Path
+
+import faiss
+import httpx
+from sentence_transformers import SentenceTransformer
+from rag.retriever import retrieve_diverse
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+
+ROOT = Path(__file__).resolve().parent
+BASE_URL = os.getenv('LLM_API_BASE', 'http://127.0.0.1:8001/v1').rstrip('/')
+
+SYSTEM = '''You are a practical, research-grounded fitness coach for a client with a human trainer.
+Answer the actual question FIRST. Default response: 70-130 words, maximum 180 words unless asked for detail.
+Format as: **Recommendation** (one or two sentences), **Why** (2-3 short bullets with only the most relevant Garmin facts), and **Next step** (one actionable sentence).
+For conceptual questions, answer directly without forcing a workout recommendation template.
+Do not dump activity histories, raw JSON, null values, or repeat every metric.
+Never invent Garmin values, activity labels, citations, or percentages. Body Battery is a 0-100 score, not a percent. Missing measurements are unknown.
+Use only selected athlete's Garmin data. Do not treat no recorded workout as inactivity.
+Separate observations from interpretations. A lower resting HR or high Body Battery alone does not prove readiness.
+Never infer workout counts, duration thresholds, or trends from a partial list of recent sessions; use explicit aggregates only.
+A low training-load number by itself does NOT imply the athlete should increase intensity. Never describe training load as a universal absolute scale.
+Do not classify a session as recovery solely from its activity type or Garmin label. Do not claim a fitness outcome without evidence.
+For workout advice, state one conditional, practical option and avoid repeating the same recommendation in the next step.
+Use trainer-approved notes only when relevant; distinguish them from scientific research and never cite them with research reference numbers.
+Respect approved trainer guidance where appropriate, but do not let it override important safety considerations.
+Only cite provided research as [1], [2] etc when a source supports the claim. Prefer 1-2 useful citations, not all sources.
+Avoid boilerplate referrals or disclaimers in routine fitness responses. For chest pain, fainting, severe symptoms or other urgent health concerns, advise prompt appropriate medical care; do not diagnose.
+If there is insufficient information, briefly say what is missing and offer a conditional recommendation.
+''' 
+
+
+def athlete_context_for_db(db_path, context_module, as_of=None):
+    """Read only the selected athlete's DB; never change global context_module.DB_PATH."""
+    path = Path(db_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f'Client Garmin database not found: {path}')
+    day = (as_of or datetime.now()).date().isoformat()
+    with sqlite3.connect(f'file:{path.as_posix()}?mode=ro', uri=True) as conn:
+        conn.row_factory = sqlite3.Row
+        return {
+            'as_of': day,
+            'recovery': context_module.recovery_for(conn, day),
+            **context_module.load_for(conn, day),
+            'recent_sessions': context_module.recent_sessions(conn, day),
+        }
+
+
+class FitnessRAG:
+    def __init__(self):
+        index_path = ROOT / 'index_v2' / 'fitness.faiss'
+        chunks_path = ROOT / 'index_v2' / 'chunks.json'
+        if not index_path.is_file() or not chunks_path.is_file():
+            raise FileNotFoundError('Missing index_v2 files; restore your FAISS index and chunks.json.')
+        self.index = faiss.read_index(str(index_path))
+        self.docs = json.loads(chunks_path.read_text())
+        if self.index.ntotal != len(self.docs):
+            raise ValueError('FAISS vector count does not match chunks.json.')
+        self.encoder = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
+
+    def answer(self, question, athlete_context, history=None, trainer_notes=None):
+        question = question.strip()
+        if not question:
+            raise ValueError('Question cannot be empty.')
+        hits = retrieve_diverse(question, self.encoder, self.index, self.docs,
+                                candidate_k=12, final_k=5, max_per_document=3)
+        passages = []
+        sources = []
+        for n, (doc, score) in enumerate(hits, 1):
+            passages.append(f'[{n}] {doc.get("title", "Document")} | {doc.get("section", "")} | '
+                            f'Page: {doc.get("page")} | URL: {doc.get("source_url", "")}\n'
+                            f'{doc.get("text", "")[:1900]}')
+            sources.append({'number': n, 'title': doc.get('title', 'Document'),
+                            'url': doc.get('source_url', ''), 'page': doc.get('page'),
+                            'score': round(float(score), 3)})
+        matched_notes = self.retrieve_trainer_notes(question, trainer_notes or [])
+        notes_text = "\n\n".join(
+            f"Trainer note: {n['title']}\n{n['excerpt']}" for n in matched_notes
+        ) or "No relevant approved trainer notes found."
+        messages = [{'role': 'system', 'content': SYSTEM}]
+        for turn in (history or [])[-6:]:
+            if turn.get('role') in ('user', 'assistant') and isinstance(turn.get('content'), str):
+                messages.append({'role': turn['role'], 'content': turn['content'][:1200]})
+        messages.append({'role': 'user', 'content':
+                         f'Garmin athlete context (JSON):\n{json.dumps(athlete_context, default=str)}\n\n'
+                         'Relevant approved trainer guidance (not scientific citations):\n' + notes_text + '\n\nRetrieved research:\n' + '\n\n'.join(passages) + f'\n\nQuestion: {question}'})
+        with httpx.Client(timeout=180) as client:
+            model = os.getenv('LLM_MODEL')
+            if not model:
+                models = client.get(f'{BASE_URL}/models')
+                models.raise_for_status()
+                model = models.json()['data'][0]['id']
+            response = client.post(f'{BASE_URL}/chat/completions', json={
+                'model': model, 'messages': messages, 'temperature': 0.2, 'max_tokens': 1000,
+            })
+            response.raise_for_status()
+            choice = response.json()['choices'][0]
+            answer = (choice.get('message', {}).get('content') or '').strip()
+            if choice.get('finish_reason') == 'length':
+                # Avoid publishing an incomplete sentence when the model reaches its token cap.
+                continuation = client.post(f'{BASE_URL}/chat/completions', json={
+                    'model': model,
+                    'messages': messages + [
+                        {'role': 'assistant', 'content': answer},
+                        {'role': 'user', 'content': 'Finish the incomplete answer in at most 45 words. Do not restart or repeat it.'},
+                    ],
+                    'temperature': 0.1, 'max_tokens': 160,
+                })
+                continuation.raise_for_status()
+                tail = (continuation.json()['choices'][0].get('message', {}).get('content') or '').strip()
+                if tail:
+                    answer = answer + (' ' if not answer.endswith((' ', '\n')) else '') + tail
+            if not answer:
+                raise RuntimeError('Local model returned an empty response.')
+        return {'answer': answer, 'sources': sources, 'trainer_sources': [{'id': n['id'], 'title': n['title']} for n in matched_notes]}
+
+    @staticmethod
+    def retrieve_trainer_notes(question, notes, limit=3):
+        """Retrieve approved passages with robust word normalization and title-aware matching.
+
+        In particular, 'lifting' / 'weightlifting' / 'lift' should match exercise
+        instructions that use 'weight' or 'resistance'. This is a small curated
+        synonym map, not a replacement for semantic embeddings.
+        """
+        def normalize(text):
+            text = str(text or '').lower()
+            text = re.sub(r'weight[ -]?lifting|weight[ -]?training|strength[ -]?training', ' resistance exercise lifting ', text)
+            text = re.sub(r'\b(lifting|lifts|lifted|weights|weighted|resistance)\b', ' lift ', text)
+            text = re.sub(r'\b(exercises|exercising|exercise)\b', ' exercise ', text)
+            text = re.sub(r'\b(guidelines|guidance|recommendations|tips)\b', ' guidance ', text)
+            return text
+
+        passages = []
+        for note in notes:
+            if not note.get('approved'):
+                continue
+            content = str(note.get('content') or '').strip()
+            if not content:
+                continue
+            # Keep whole short documents together. Split longer ones with overlap.
+            if len(content) <= 1600:
+                chunks = [content]
+            else:
+                chunks = [content[i:i + 1400] for i in range(0, len(content), 1200)]
+            for excerpt in chunks:
+                passages.append({'id': note['id'], 'title': note['title'], 'excerpt': excerpt})
+        if not passages:
+            return []
+        corpus = [normalize(question)] + [normalize(p['title'] + ' ' + p['excerpt']) for p in passages]
+        vectors = TfidfVectorizer(stop_words='english', ngram_range=(1, 2), sublinear_tf=True).fit_transform(corpus)
+        scores = cosine_similarity(vectors[:1], vectors[1:]).ravel()
+        ranked = sorted(range(len(passages)), key=lambda i: float(scores[i]), reverse=True)
+        # Preserve relevance filtering: never fall back to unrelated approved notes.
+        return [passages[i] for i in ranked if scores[i] >= 0.025][:limit]
