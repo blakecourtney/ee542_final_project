@@ -3,10 +3,13 @@ import sqlite3
 from datetime import datetime, timedelta, date  
 from .store import connect
 from pathlib import Path
+from .store import DEFAULT_DB_PATH
 
-DB_PATH = str(
-    Path(__file__).resolve().parent.parent / "data" / "garmin.db"
-)
+
+DB_PATH = DEFAULT_DB_PATH
+#str(
+#    Path(__file__).resolve().parent.parent / "data" / "garmin.db"
+#)
 
 FETCH_ROW = "SELECT * FROM daily_health WHERE calendar_date = ?"
 RESTING_HR_AVG = """
@@ -140,10 +143,10 @@ def recent_sessions(conn, day: str, limit: int = 7) -> list[dict]:
         })
     return sessions
 
-def get_athlete_context(as_of: datetime | None = None) -> dict:
+def get_athlete_context(as_of: datetime | None = None, db_path=DEFAULT_DB_PATH) -> dict:
     """Summary of the athlete's recent training and recovery, for the chatbot."""
     day = (as_of or datetime.now()).date().isoformat()
-    conn = connect(DB_PATH)
+    conn = connect(str(db_path))
     try:
         return {
             "as_of": day,

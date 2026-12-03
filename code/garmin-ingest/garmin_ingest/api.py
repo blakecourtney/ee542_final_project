@@ -65,6 +65,7 @@ if __name__ == "__main__":
     from datetime import timedelta
     end = date.today()
     start = end - timedelta(days=29)
+    client = make_client()
     for name, fn in [("sleep", fetch_sleep), ("hrv", fetch_hrv), ("daily", fetch_daily)]:
         entries = fn(client, start, end)
         print(name, len(entries), entries[0]["calendarDate"] if entries else None)

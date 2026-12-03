@@ -1,8 +1,17 @@
-python-dotenv
-sqlite3
-collections.abc
-os
-garmin_personal_api
-zipfile
-io
-fitdecode
+# Garmin ingestion
+garmin-connect-personal-api-python>=1.0
+python-dotenv>=1.0
+fitdecode>=0.10
+
+# Web portal
+streamlit>=1.30
+pandas>=2.0
+
+# RAG chatbot
+sentence-transformers>=3.0,<6
+faiss-cpu>=1.8
+numpy>=1.26
+httpx>=0.27
+pymupdf>=1.24          #imported as "fitz" in build_index.py
+beautifulsoup4>=4.12   #imported as "bs4" in build_index.py
+scikit-learn>=1.3
