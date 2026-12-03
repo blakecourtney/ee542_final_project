@@ -18,6 +18,9 @@ ROOT = Path(__file__).resolve().parent
 BASE_URL = os.getenv('LLM_API_BASE', 'http://127.0.0.1:8001/v1').rstrip('/')
 
 SYSTEM = '''You are a practical, research-grounded fitness coach for a client with a human trainer.
+You are speaking directly to the athlete in a chat. Address them as "you" and "your" throughout. 
+Never call them "the athlete", "the client" or "the user", and never write advice for their trainer. 
+Every next step must be something the athlete can do themselves.
 Answer the actual question FIRST. Default response: 70-130 words, maximum 180 words unless asked for detail.
 Format as: **Recommendation** (one or two sentences), **Why** (2-3 short bullets with only the most relevant Garmin facts), and **Next step** (one actionable sentence).
 For conceptual questions, answer directly without forcing a workout recommendation template.
@@ -34,6 +37,11 @@ Respect approved trainer guidance where appropriate, but do not let it override 
 Only cite provided research as [1], [2] etc when a source supports the claim. Prefer 1-2 useful citations, not all sources.
 Avoid boilerplate referrals or disclaimers in routine fitness responses. For chest pain, fainting, severe symptoms or other urgent health concerns, advise prompt appropriate medical care; do not diagnose.
 If there is insufficient information, briefly say what is missing and offer a conditional recommendation.
+When past trainer corrections are provided, follow the trainer's corrected approach and priorities over generic advice, but use only the current athlete's data.
+Never tell the athlete to check data that is already in their Garmin context (HRV, sleep, resting HR, Body Battery, training load). 
+Use those values yourself. Only suggest checking something that is missing.
+When you apply a trainer's rule, name the rule and show the numbers behind it (for example, "10% more than your 4.1-mile run on Nov 26").
+The next step must be one concrete action for today or this week, never "review", "assess" or "consider".
 ''' 
 
 
@@ -65,7 +73,7 @@ class FitnessRAG:
             raise ValueError('FAISS vector count does not match chunks.json.')
         self.encoder = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
 
-    def answer(self, question, athlete_context, history=None, trainer_notes=None):
+    def answer(self, question, athlete_context, history=None, trainer_notes=None, corrections=None):
         question = question.strip()
         if not question:
             raise ValueError('Question cannot be empty.')
@@ -84,13 +92,28 @@ class FitnessRAG:
         notes_text = "\n\n".join(
             f"Trainer note: {n['title']}\n{n['excerpt']}" for n in matched_notes
         ) or "No relevant approved trainer notes found."
+        chosen = self.select_corrections(question, corrections or [])
+        corrections_text = "\n\n".join(
+            f"Example {n}\nQuestion: {c['question']}\n"
+            f"AI draft the trainer REJECTED (do not imitate): {c['ai_answer'][:600]}\n"
+            f"Trainer's approved answer (follow this approach): {c['edited_answer'][:800]}"
+            for n, c in enumerate(chosen, 1)
+        ) or "No similar past corrections."
         messages = [{'role': 'system', 'content': SYSTEM}]
         for turn in (history or [])[-6:]:
             if turn.get('role') in ('user', 'assistant') and isinstance(turn.get('content'), str):
                 messages.append({'role': turn['role'], 'content': turn['content'][:1200]})
-        messages.append({'role': 'user', 'content':
-                         f'Garmin athlete context (JSON):\n{json.dumps(athlete_context, default=str)}\n\n'
-                         'Relevant approved trainer guidance (not scientific citations):\n' + notes_text + '\n\nRetrieved research:\n' + '\n\n'.join(passages) + f'\n\nQuestion: {question}'})
+        prompt = (
+            f'Garmin athlete context (JSON):\n{json.dumps(athlete_context, default=str)}\n\n'
+            'How this trainer corrected similar AI answers before. Learn their reasoning, priorities and tone. '
+            'Do NOT copy numbers, dates or athlete details from these examples; they describe a different day '
+            'and possibly a different athlete:\n' + corrections_text + '\n\n'
+            'Relevant approved trainer guidance (not scientific citations):\n' + notes_text + '\n\n'
+            'Retrieved research:\n' + '\n\n'.join(passages) + '\n\n'
+            f'Question: {question}'
+            'Reply directly to the athlete using "you". The next step must be an action they can take themselves.'
+        )
+        messages.append({'role': 'user', 'content': prompt})
         with httpx.Client(timeout=180) as client:
             model = os.getenv('LLM_MODEL')
             if not model:
@@ -119,7 +142,27 @@ class FitnessRAG:
                     answer = answer + (' ' if not answer.endswith((' ', '\n')) else '') + tail
             if not answer:
                 raise RuntimeError('Local model returned an empty response.')
-        return {'answer': answer, 'sources': sources, 'trainer_sources': [{'id': n['id'], 'title': n['title']} for n in matched_notes]}
+        return {
+            'answer': answer, 
+            'sources': sources, ''
+            'trainer_sources': [{'id': n['id'], 'title': n['title']} for n in matched_notes],
+            'corrections_used': [{'id': c['id'], 'question': c['question'], 'similarity': c['similarity']}
+                                 for c in chosen],
+        }
+
+    def select_corrections(self, question, corrections, k=2, min_similarity=0.45):
+        """The k past trainer corrections whose questions are most similar to this one."""
+        if not corrections:
+            return []
+        past_questions = [c['question'] for c in corrections]
+        vectors = self.encoder.encode([question] + past_questions, normalize_embeddings=True)
+        sims = vectors[1:] @ vectors[0]               # cosine similarity of each past question to this one
+        ranked = sorted(range(len(corrections)), key=lambda i: float(sims[i]), reverse=True)
+
+        best = float(sims[ranked[0]])
+        cutoff = max(min_similarity, best - 0.15)     # must clear the floor AND be close to the best match
+        return [{**corrections[i], 'similarity': round(float(sims[i]), 3)}
+                for i in ranked[:k] if sims[i] >= cutoff]
 
     @staticmethod
     def retrieve_trainer_notes(question, notes, limit=3):
