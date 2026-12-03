@@ -21,15 +21,6 @@ import coach_store
 # get pathname
 APP_DIR = Path(__file__).resolve().parent 
 
-
-# Presentation-only styling. No changes to storage or coaching logic.
-def apply_relay_theme():
-    st.markdown('\n<style>\n:root {color-scheme:dark;}\n.stApp {background: radial-gradient(ellipse at 85% 0%, #24203e 0%, #101323 43%, #101323 100%); color:#f3f1fa;}\n[data-testid="stHeader"] {background:transparent;}\n[data-testid="stSidebar"] {background:#15182b; border-right:1px solid #30334a;}\n[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p {color:#b8bbd0;}\n[data-testid="stSidebar"] [role="radiogroup"] {gap:6px;}\n[data-testid="stSidebar"] [role="radiogroup"] label {padding:8px 10px; border-radius:9px;}\n[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {background:#382b58; border:1px solid #64508e;}\n.block-container {max-width:1350px; padding-top:3.5rem; padding-bottom:3rem;}\nh1,h2,h3 {letter-spacing:-.035em; color:#f5f3ff!important;}\n[data-testid="stCaptionContainer"] {color:#aeb3cb;}\n[data-testid="stMetric"] {background:#1b2035; border:1px solid #343951; border-radius:14px; padding:14px 12px; min-height:110px; box-shadow:0 5px 16px #080a1429;}\n[data-testid="stMetricLabel"] {color:#b9bdd3;}\n[data-testid="stMetricValue"] {font-size:clamp(1.05rem,1.65vw,1.65rem); color:#f5f3ff;}\n[data-testid="stMetricDelta"] {white-space:normal;}\n[data-testid="stVerticalBlockBorderWrapper"], [data-testid="stForm"] {border-color:#363950!important; border-radius:16px!important;}\n[data-testid="stChatMessage"] {background:#1b2035; border:1px solid #343951; border-radius:15px; padding:16px;}\n[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {background:#29213f; border-color:#4c3c70;}\n[data-testid="stExpander"] details {background:#1b2035; border:1px solid #343951; border-radius:12px;}\n.stButton button, .stFormSubmitButton button, .stDownloadButton button {border-radius:10px; font-weight:600; border-color:#51456f;}\n.stButton button:hover, .stFormSubmitButton button:hover {border-color:#b69aff; color:#e3d6ff;}\nbutton[kind="primary"], button[kind="primaryFormSubmit"] {background:#7952ce!important; color:white!important; border-color:#7952ce!important;}\n[data-baseweb="input"], [data-baseweb="textarea"], [data-baseweb="select"] > div {border-radius:10px!important;}\n[data-testid="stAlert"] {border-radius:12px;}\n.relay-hero {padding:24px 28px; border:1px solid #51416f; border-radius:20px; background:linear-gradient(120deg,#25213e,#352651); margin:0 0 22px;}\n.relay-hero h1 {font-size:clamp(1.8rem,3vw,2.65rem); margin:4px 0 8px; padding:0; line-height:1.15;}\n.relay-hero p {color:#d1cce4; margin:0; font-size:1rem;}\n.relay-eyebrow {font-size:.72rem; letter-spacing:.16em; font-weight:700; color:#c6aaff; text-transform:uppercase;}\n.relay-brand {font-size:2.3rem; font-weight:850; letter-spacing:-.07em; font-style:italic; color:#e0d2ff; line-height:1.15;}\n.relay-brand span {color:#ad85ff;}\n.relay-tag {font-size:.8rem; color:#b8bbd0; margin:5px 0 18px;}\n.relay-login {text-align:center; padding:25px 12px 12px;}\n.relay-login .relay-brand {font-size:4rem;}\n.relay-login p {color:#c9c5dc; font-size:1.1rem;}\n</style>\n', unsafe_allow_html=True)
-
-def relay_hero(label, title, subtitle):
-    from html import escape
-    st.markdown(f'<div class="relay-hero"><div class="relay-eyebrow">{escape(label)}</div><h1>{escape(title)}</h1><p>{escape(subtitle)}</p></div>', unsafe_allow_html=True)
-
 # fake account setup
 PEOPLE = {
     "Anchal": ["Blake", "Kendal"],
@@ -85,8 +76,8 @@ def _locks() -> dict:
     return {"context": threading.Lock(), "sync": threading.Lock()}  
 
 @contextmanager
-def _db_path_override(module, path: str, lock_name: str):
-    with _locks()[lock_name]:
+def _db_path_override(module, path: str, lock_name: str, locks: Optional[dict] = None):
+    with (locks or _locks())[lock_name]:
         original = module.DB_PATH
         module.DB_PATH = path
         try:
@@ -94,17 +85,195 @@ def _db_path_override(module, path: str, lock_name: str):
         finally:
             module.DB_PATH = original
 
-def sync_client_data(client: str) -> Optional[str]:
+def sync_client_data(client: str, locks: Optional[dict] = None) -> Optional[str]:
     db_path = CLIENT_DBS.get(client)
     try:
         import garmin_ingest.sync as sync_mod
-        with _db_path_override(sync_mod, db_path, "sync"):
+        with _db_path_override(sync_mod, db_path, "sync", locks), _garmin_key_override(get_garmin_key(client)):
             result = sync_mod.run_sync()
         get_workouts.clear()  
         return (f"Synced: {result['activities_written']} new activities.")
     except Exception:
         logging.exception("Sync failed for %s", client)
         return "Couldn't update. Showing only your last saved data."
+
+# use each client's own garmin code (garmin_ingest/api.py reads it from this environment variable)
+GARMIN_KEY_ENV = "GARMIN_PERSONAL_API_KEY"
+
+@contextmanager
+def _garmin_key_override(key: Optional[str]):
+    if not key:
+        yield
+        return
+    original = os.environ.get(GARMIN_KEY_ENV)
+    os.environ[GARMIN_KEY_ENV] = key
+    try:
+        yield
+    finally:
+        if original is None:
+            os.environ.pop(GARMIN_KEY_ENV, None)
+        else:
+            os.environ[GARMIN_KEY_ENV] = original
+
+# garmin codes are saved encrypted, the secret for that is kept in data/secret.key
+def _fernet():
+    try:
+        from cryptography.fernet import Fernet
+    except ImportError as exc:
+        raise RuntimeError("Saving a Garmin code needs the cryptography package. "
+                           "Install it with: pip install cryptography") from exc
+    key_file = APP_DIR / "data" / "secret.key"
+    key_file.parent.mkdir(parents=True, exist_ok=True)
+    if not key_file.exists():
+        key_file.write_bytes(Fernet.generate_key())
+        key_file.chmod(0o600)
+    return Fernet(key_file.read_bytes())
+
+# get a client's garmin code (None if they didn't add one)
+def get_garmin_key(client: str) -> Optional[str]:
+    conn = _feedback_conn()
+    try:
+        row = conn.execute("SELECT garmin_key FROM users WHERE display_name = ? AND role = 'client'",
+                           (client,)).fetchone()
+    finally:
+        conn.close()
+    if not row or not row["garmin_key"]:
+        return None
+    return _fernet().decrypt(row["garmin_key"].encode()).decode()
+
+# every client with their own code gets their own garmin database
+def garmin_db_path(username: str) -> str:
+    return str(APP_DIR / "data" / "garmin" / f"{username}.db")
+
+def load_client_dbs() -> None:
+    conn = _feedback_conn()
+    try:
+        rows = conn.execute("SELECT username, display_name FROM users "
+                            "WHERE role = 'client' AND garmin_key IS NOT NULL").fetchall()
+    finally:
+        conn.close()
+    for r in rows:
+        CLIENT_DBS[r["display_name"]] = garmin_db_path(r["username"])
+
+# make sure a garmin code works before saving it
+def check_garmin_key(key: str) -> Optional[str]:
+    try:
+        import garmin_ingest.api as api_mod
+        with _locks()["sync"], _garmin_key_override(key):
+            api_mod.list_activities(api_mod.make_client(), start=0, limit=1)
+        return None
+    except ImportError:
+        return "The Garmin package isn't installed, so the code couldn't be checked."
+    except Exception:
+        logging.exception("Garmin code check failed")
+        return "Couldn't connect to Garmin with that code. Check it and try again, or leave it blank."
+
+# check if a client added their own garmin code
+def has_own_garmin_key(client: str) -> bool:
+    conn = _feedback_conn()
+    try:
+        row = conn.execute("SELECT 1 FROM users WHERE display_name = ? AND role = 'client' "
+                           "AND garmin_key IS NOT NULL", (client,)).fetchone()
+    finally:
+        conn.close()
+    return row is not None
+
+def _username_of(client: str) -> Optional[str]:
+    conn = _feedback_conn()
+    try:
+        row = conn.execute("SELECT username FROM users WHERE display_name = ? AND role = 'client'",
+                           (client,)).fetchone()
+    finally:
+        conn.close()
+    return row["username"] if row else None
+
+# save a new garmin code for an existing client and start syncing
+def connect_garmin(client: str, key: str) -> Optional[str]:
+    username = _username_of(client)
+    if not username:
+        return "Couldn't find your account."
+    if _sync_jobs().get(client, {}).get("state") == "running":
+        return "A sync is running right now. Try again in a moment."
+    try:
+        fernet = _fernet()
+    except RuntimeError as exc:
+        return str(exc)
+    error = check_garmin_key(key)
+    if error:
+        return error
+    replacing = has_own_garmin_key(client)
+    conn = _feedback_conn()
+    try:
+        conn.execute("UPDATE users SET garmin_key = ? WHERE display_name = ? AND role = 'client'",
+                     (fernet.encrypt(key.encode()).decode(), client))
+        conn.commit()
+    finally:
+        conn.close()
+    if replacing:
+        Path(garmin_db_path(username)).unlink(missing_ok=True)
+    CLIENT_DBS[client] = garmin_db_path(username)
+    get_workouts.clear()
+    start_background_sync(client)
+    return None
+
+# remove a client's garmin code and the garmin data synced with it
+def disconnect_garmin(client: str) -> Optional[str]:
+    username = _username_of(client)
+    if not username:
+        return "Couldn't find your account."
+    if _sync_jobs().get(client, {}).get("state") == "running":
+        return "A sync is running right now. Try again in a moment."
+    conn = _feedback_conn()
+    try:
+        conn.execute("UPDATE users SET garmin_key = NULL WHERE display_name = ? AND role = 'client'", (client,))
+        conn.commit()
+    finally:
+        conn.close()
+    Path(garmin_db_path(username)).unlink(missing_ok=True)
+    CLIENT_DBS.pop(client, None)
+    _sync_jobs().pop(client, None)
+    get_workouts.clear()
+    return None
+
+# run the sync in the background so logging in is instant
+@st.cache_resource
+def _sync_jobs() -> dict:
+    return {}
+
+def _background_sync(client: str, jobs: dict, locks: dict) -> None:
+    msg = ""
+    try:
+        msg = sync_client_data(client, locks) or ""
+    finally:
+        jobs[client] = {"state": "done", "msg": msg}
+
+def start_background_sync(client: str) -> None:
+    if not CLIENT_DBS.get(client):
+        return
+    jobs = _sync_jobs()
+    if jobs.get(client, {}).get("state") == "running":
+        return
+    jobs[client] = {"state": "running", "msg": ""}
+    threading.Thread(target=_background_sync, args=(client, jobs, _locks()), daemon=True).start()
+
+# reload the page by itself once the sync is done
+if hasattr(st, "fragment"):
+    @st.fragment(run_every=2)
+    def _wait_for_sync(client: str) -> None:
+        if _sync_jobs().get(client, {}).get("state") != "running":
+            st.rerun()
+
+# show sync progress or result in the sidebar
+def show_sync_status(client: str) -> None:
+    job = _sync_jobs().get(client)
+    if not job:
+        return
+    if job["state"] == "running":
+        st.sidebar.caption("Syncing your latest workouts...")
+        if hasattr(st, "fragment"):
+            _wait_for_sync(client)
+    else:
+        st.sidebar.caption(job["msg"])
 
 
 # put trainer feedback in database
@@ -136,12 +305,19 @@ def _feedback_conn() -> sqlite3.Connection:
         display_name  TEXT NOT NULL,   -- unique; used as the client/trainer name everywhere
         role          TEXT NOT NULL,   -- 'trainer' or 'client'
         trainer       TEXT,            -- clients only: display_name of their coach
+        garmin_key    TEXT,            -- clients only: encrypted garmin api code
         salt          BLOB NOT NULL,
         password_hash TEXT NOT NULL
     )""")
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
     if "trainer" not in cols: 
         conn.execute("ALTER TABLE users ADD COLUMN trainer TEXT")
+    if "garmin_key" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN garmin_key TEXT")
+    conn.execute("""CREATE TABLE IF NOT EXISTS trainer_profiles (
+        trainer TEXT PRIMARY KEY, program TEXT, specialties TEXT, description TEXT, unique_approach TEXT
+    )""")
+    conn.commit()
     return conn
 
 # get the feedback for a specific workout
@@ -272,11 +448,6 @@ def seed_users(roster: dict) -> None:
         for name, role, trainer in people:
             username = _username_for(name)
             if username in existing:
-                if role == "client":
-                    conn.execute(
-                        "UPDATE users SET trainer = ? WHERE username = ? AND role = 'client'",
-                        (trainer, username),
-                    )
                 continue
             salt = os.urandom(16)
             conn.execute(
@@ -297,7 +468,7 @@ def get_roster() -> dict:
         ).fetchall()
     finally:
         conn.close()
-    roster = {trainer: list(clients) for trainer, clients in PEOPLE.items()}
+    roster = {}
     for row in rows:
         if row["role"] == "trainer":
             roster.setdefault(row["display_name"], [])
@@ -320,7 +491,7 @@ def is_coach_of(trainer: str, client: str) -> bool:
 
 # create new accounts
 def create_user(username: str, display_name: str, password: str, role: str,
-                trainer: Optional[str] = None) -> Optional[str]:
+                trainer: Optional[str] = None, garmin_key: Optional[str] = None) -> Optional[str]:
     username = username.strip().lower()
     display_name = " ".join(display_name.split())
     if not re.fullmatch(r"[a-z0-9_]{3,30}", username):
@@ -333,16 +504,28 @@ def create_user(username: str, display_name: str, password: str, role: str,
         return "Please choose a coach."
     conn = _feedback_conn()
     try:
+        if role == "client" and not conn.execute("SELECT 1 FROM users WHERE display_name = ? AND role = 'trainer'", (trainer,)).fetchone():
+            return "Please choose an available trainer."
         if conn.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
             return "That username is taken."
         if conn.execute("SELECT 1 FROM users WHERE lower(display_name) = lower(?)", (display_name,)).fetchone():
             return "Someone with that name already has an account."
+        encrypted_key = None
+        if role == "client" and garmin_key:
+            try:
+                fernet = _fernet()
+            except RuntimeError as exc:
+                return str(exc)
+            error = check_garmin_key(garmin_key)
+            if error:
+                return error
+            encrypted_key = fernet.encrypt(garmin_key.encode()).decode()
         salt = os.urandom(16)
         conn.execute(
-            "INSERT INTO users (username, display_name, role, trainer, salt, password_hash) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (username, display_name, role, trainer, garmin_key, salt, password_hash) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (username, display_name, role, trainer if role == "client" else None,
-             salt, _hash_password(password, salt)),
+             encrypted_key, salt, _hash_password(password, salt)),
         )
         conn.commit()
         return None
@@ -366,15 +549,19 @@ def authenticate(username: str, password: str) -> Optional[dict]:
 
 # sync data when logging in
 def _start_session(user: dict) -> None:
-    if user["role"] == "client" and CLIENT_DBS.get(user["name"]):
-        with st.spinner("Syncing your latest workouts..."):
-            st.session_state["sync_msg"] = sync_client_data(user["name"])
+    if user["role"] == "client":
+        start_background_sync(user["name"])
+    st.session_state.pop("signup_pending", None)
+    st.session_state.pop("signup_back", None)
     st.session_state.user = user
     st.rerun()
 
 # log in page
 def render_login() -> None:
     st.markdown('<div class="relay-login"><div class="relay-brand">Relay<span>!</span></div><p>Smart coaching. Human connection.</p><div class="relay-eyebrow">AI guidance · Real trainers · Your fitness data</div></div>', unsafe_allow_html=True)
+    if st.session_state.get("signup_pending"):
+        render_signup()
+        return
     _, col, _ = st.columns([1, 2, 1])
     with col:
         tab_login, tab_signup = st.tabs(["Log in", "Create account"])
@@ -394,36 +581,149 @@ def render_login() -> None:
             render_signup()
 
 # create account page
+def trainer_profiles():
+    conn = _feedback_conn()
+    try:
+        return [dict(r) for r in conn.execute("""SELECT u.display_name AS trainer,
+            p.program, p.specialties, p.description, p.unique_approach
+            FROM users u LEFT JOIN trainer_profiles p ON p.trainer = u.display_name
+            WHERE u.role = 'trainer' ORDER BY u.display_name""")]
+    finally:
+        conn.close()
+
+
+def choose_trainer(key, current=None):
+    profiles = trainer_profiles()
+    names = [p['trainer'] for p in profiles]
+    if not names:
+        st.info("No trainers are available yet.")
+        return None
+    selected = st.session_state.get(key)
+    if selected not in names or selected == current:
+        selected = None
+    for p in profiles:
+        with st.container(border=True):
+            st.subheader(p['trainer'] + (" (current trainer)" if p['trainer'] == current else ""))
+            st.markdown("**" + (p['program'] or "Coaching program") + "**")
+            st.caption(p['specialties'] or "Specialties not provided yet")
+            st.write(p['description'] or "Program description coming soon.")
+            st.markdown("**What makes this program unique**")
+            st.write(p['unique_approach'] or "This trainer has not added their approach yet.")
+            name = p['trainer']
+            if name == current:
+                st.caption("Your current trainer")
+            else:
+                active = selected == name
+                if st.button(
+                    f"Selected: {name}" if active else f"Switch to {name}" if current else f"Choose {name}",
+                    key=f"{key}_card_{name}",
+                    type="primary" if active else "secondary",
+                    use_container_width=True,
+                ):
+                    st.session_state[key] = name
+                    st.rerun()
+    return selected
+
+
+def render_trainer_profile(trainer):
+    st.subheader("Your coaching program")
+    p = next((p for p in trainer_profiles() if p['trainer'] == trainer), {})
+    with st.form("trainer_profile_form"):
+        program = st.text_input("Program name", p.get('program') or "")
+        specialties = st.text_input("Specialties", p.get('specialties') or "")
+        description = st.text_area("Program description", p.get('description') or "")
+        unique = st.text_area("What makes your program unique?", p.get('unique_approach') or "")
+        if st.form_submit_button("Save profile", type="primary"):
+            with _feedback_conn() as conn:
+                conn.execute("INSERT OR REPLACE INTO trainer_profiles VALUES (?, ?, ?, ?, ?)",
+                             (trainer, program, specialties, description, unique))
+            conn.close()
+            st.success("Your profile is now visible to clients.")
+
+
+def render_change_trainer(client, current):
+    st.subheader("Find your coach")
+    st.caption(f"Your current trainer is {current}.")
+    selected = choose_trainer(f"change_trainer_{client}", current)
+    if not selected or selected == current:
+        return
+    st.info("Your new trainer will be able to view your workout and health data. Your previous trainer will lose access through the trainer dashboard. Existing feedback and AI chat history are retained; direct messages remain with the original conversation.")
+    consent = st.checkbox("I agree to share my training data with this trainer.", key=f"consent_{client}_{selected}")
+    if st.button("Confirm trainer change", type="primary", disabled=not consent):
+        with _feedback_conn() as conn:
+            result = conn.execute("""UPDATE users SET trainer = ? WHERE display_name = ? AND role = 'client'
+                AND trainer = ? AND EXISTS (SELECT 1 FROM users WHERE display_name = ? AND role = 'trainer')""",
+                (selected, client, current, selected))
+        conn.close()
+        if result.rowcount:
+            st.session_state.pop(f"change_trainer_{client}", None)
+            st.rerun()
+        else:
+            st.error("The trainer assignment changed or the trainer is unavailable. Reload and try again.")
+
+
 def render_signup() -> None:
+    pending = st.session_state.get("signup_pending")
+    if pending:
+        st.caption("Step 2 of 2")
+        st.progress(1.0)
+        st.subheader("Find your coach")
+        coach = choose_trainer("signup_coach")
+        consent = st.checkbox("I agree to share my workout and health data with my selected coach.")
+        if st.button("Create account", type="primary", disabled=not (coach and consent)):
+            with st.spinner("Creating your account..."):
+                error = create_user(pending['username'], pending['name'], pending['password'], "client", coach, pending['garmin_key'])
+            if error:
+                st.error(error)
+            else:
+                name = " ".join(pending['name'].split())
+                username = pending['username'].strip().lower()
+                if pending['garmin_key']:
+                    CLIENT_DBS[name] = garmin_db_path(username)
+                st.session_state.pop("signup_pending", None)
+                st.session_state.pop("signup_coach", None)
+                _start_session({"username": username, "name": name, "role": "client"})
+        if st.button("Back to account details"):
+            st.session_state["signup_back"] = {k: pending[k] for k in ('name', 'username')}
+            st.session_state.pop("signup_pending", None)
+            st.session_state.pop("signup_coach", None)
+            st.rerun()
+        return
     role = st.radio("I am a", ["Client", "Trainer"], horizontal=True, key="signup_role").lower()
-    trainers = list(get_roster().keys())
+    back = st.session_state.get("signup_back", {})
+    if role == "client":
+        st.caption("Step 1 of 2")
+        st.progress(0.5)
     with st.form("signup_form"):
-        name = st.text_input("Full name")
-        username = st.text_input("Choose a username")
+        name = st.text_input("Full name", value=back.get('name', ''))
+        username = st.text_input("Choose a username", value=back.get('username', ''))
         password = st.text_input("Password (8+ characters)", type="password")
         confirm = st.text_input("Confirm password", type="password")
-        coach, code = None, ""
+        garmin_key, code = "", ""
         if role == "client":
-            coach = st.selectbox("Your coach", trainers) if trainers else None
-            st.caption("By choosing a coach, you allow them to view your workout and health "
-                       "data and to send you feedback.")
+            garmin_key = st.text_input("Garmin API code (optional)", type="password")
+            st.caption("Optional. Your code is stored encrypted when your account is created.")
         else:
             code = st.text_input("Trainer sign-up code", type="password")
-        submitted = st.form_submit_button("Create account", type="primary")
+        submitted = st.form_submit_button("Continue to trainer selection" if role == "client" else "Create account", type="primary")
     if not submitted:
         return
     if password != confirm:
         st.error("Passwords don't match.")
-    elif role == "trainer" and not hmac.compare_digest(code, TRAINER_SIGNUP_CODE):
-        time.sleep(1)
+    elif not name.strip() or not re.fullmatch(r"[a-z0-9_]{3,30}", username.strip().lower()) or len(password) < 8:
+        st.error("Enter your name, a valid username (3-30 letters, numbers or underscores), and a password of at least 8 characters.")
+    elif role == "client":
+        st.session_state["signup_pending"] = dict(name=name, username=username, password=password, garmin_key=garmin_key.strip() or None)
+        st.session_state.pop("signup_back", None)
+        st.rerun()
+    elif not hmac.compare_digest(code, TRAINER_SIGNUP_CODE):
         st.error("Invalid trainer sign-up code.")
     else:
-        error = create_user(username, name, password, role, coach)
+        error = create_user(username, name, password, role)
         if error:
             st.error(error)
         else:
-            _start_session({"username": username.strip().lower(),
-                            "name": " ".join(name.split()), "role": role})
+            _start_session({"username": username.strip().lower(), "name": " ".join(name.split()), "role": role})
 
 
 # get workout data
@@ -506,11 +806,21 @@ def render_workout_stats(w: dict) -> None:
     c[4].metric("Training Load", fmt_num(w["training_load"]))
     c[5].metric("Aerobic TE", fmt_num(w["aerobic_te"], digits=1))
 
+# Presentation-only styling. No changes to storage or coaching logic.
+def apply_relay_theme():
+    st.markdown('\n<style>\n:root {color-scheme:dark;}\n.stApp {background: radial-gradient(ellipse at 85% 0%, #24203e 0%, #101323 43%, #101323 100%); color:#f3f1fa;}\n[data-testid="stHeader"] {background:transparent;}\n[data-testid="stSidebar"] {background:#15182b; border-right:1px solid #30334a;}\n[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p {color:#b8bbd0;}\n[data-testid="stSidebar"] [role="radiogroup"] {gap:6px;}\n[data-testid="stSidebar"] [role="radiogroup"] label {padding:8px 10px; border-radius:9px;}\n[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {background:#382b58; border:1px solid #64508e;}\n.block-container {max-width:1350px; padding-top:3.5rem; padding-bottom:3rem;}\nh1,h2,h3 {letter-spacing:-.035em; color:#f5f3ff!important;}\n[data-testid="stCaptionContainer"] {color:#aeb3cb;}\n[data-testid="stMetric"] {background:#1b2035; border:1px solid #343951; border-radius:14px; padding:14px 12px; min-height:110px; box-shadow:0 5px 16px #080a1429;}\n[data-testid="stMetricLabel"] {color:#b9bdd3;}\n[data-testid="stMetricValue"] {font-size:clamp(1.05rem,1.65vw,1.65rem); color:#f5f3ff;}\n[data-testid="stMetricDelta"] {white-space:normal;}\n[data-testid="stVerticalBlockBorderWrapper"], [data-testid="stForm"] {border-color:#363950!important; border-radius:16px!important;}\n[data-testid="stChatMessage"] {background:#1b2035; border:1px solid #343951; border-radius:15px; padding:16px;}\n[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {background:#29213f; border-color:#4c3c70;}\n[data-testid="stExpander"] details {background:#1b2035; border:1px solid #343951; border-radius:12px;}\n.stButton button, .stFormSubmitButton button, .stDownloadButton button {border-radius:10px; font-weight:600; border-color:#51456f;}\n.stButton button:hover, .stFormSubmitButton button:hover {border-color:#b69aff; color:#e3d6ff;}\nbutton[kind="primary"], button[kind="primaryFormSubmit"] {background:#7952ce!important; color:white!important; border-color:#7952ce!important;}\n[data-baseweb="input"], [data-baseweb="textarea"], [data-baseweb="select"] > div {border-radius:10px!important;}\n[data-testid="stAlert"] {border-radius:12px;}\n.relay-hero {padding:24px 28px; border:1px solid #51416f; border-radius:20px; background:linear-gradient(120deg,#25213e,#352651); margin:0 0 22px;}\n.relay-hero h1 {font-size:clamp(1.8rem,3vw,2.65rem); margin:4px 0 8px; padding:0; line-height:1.15;}\n.relay-hero p {color:#d1cce4; margin:0; font-size:1rem;}\n.relay-eyebrow {font-size:.72rem; letter-spacing:.16em; font-weight:700; color:#c6aaff; text-transform:uppercase;}\n.relay-brand {font-size:2.3rem; font-weight:850; letter-spacing:-.07em; font-style:italic; color:#e0d2ff; line-height:1.15;}\n.relay-brand span {color:#ad85ff;}\n.relay-tag {font-size:.8rem; color:#b8bbd0; margin:5px 0 18px;}\n.relay-login {text-align:center; padding:25px 12px 12px;}\n.relay-login .relay-brand {font-size:4rem;}\n.relay-login p {color:#c9c5dc; font-size:1.1rem;}\n</style>\n', unsafe_allow_html=True)
+
+def relay_hero(label, title, subtitle):
+    from html import escape
+    st.markdown(f'<div class="relay-hero"><div class="relay-eyebrow">{escape(label)}</div><h1>{escape(title)}</h1><p>{escape(subtitle)}</p></div>', unsafe_allow_html=True)
+
 # main page once logged in
 def main():
     st.set_page_config(page_title="Relay!", page_icon="🏃", layout="wide")
     apply_relay_theme()
     seed_users(PEOPLE)
+    # add clients who connected their own garmin code
+    load_client_dbs()
 
     user = st.session_state.get("user")
     if not user:
@@ -519,8 +829,8 @@ def main():
 
     st.sidebar.markdown('<div class="relay-brand">Relay<span>!</span></div><div class="relay-tag">Smart coaching. Human connection.</div>', unsafe_allow_html=True)
     st.sidebar.caption(f"Signed in as **{user['name']}**")
-    if st.session_state.get("sync_msg"):
-        st.sidebar.caption(st.session_state["sync_msg"])
+    if user["role"] == "client":
+        show_sync_status(user["name"])
     if st.sidebar.button("Log out"):
         del st.session_state["user"]
         st.session_state.pop("sync_msg", None)
@@ -644,17 +954,101 @@ def _render_client_history(client: str, db_path: str) -> None:
                 relay_chart(valid["distance_km"] / (valid["duration_min"] / 60), "km/h", bars=False)
 
 def relay_chart(series, label, color="#A78BFA", bars=True, height=210):
+    """Render a high-contrast Altair chart that matches the Relay dark theme."""
     import altair as alt
+
     frame = series.rename("value").reset_index()
     frame.columns = ["date", "value"]
+    frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
+    frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
+    frame = frame.dropna(subset=["date", "value"]).sort_values("date")
+
+    if frame.empty:
+        st.info("Not enough data to display this chart.")
+        return
+
     base = alt.Chart(frame).encode(
-        x=alt.X("date:T", title=None, axis=alt.Axis(format="%b %d", tickCount=5, labelAngle=0)),
-        y=alt.Y("value:Q", title=label),
-        tooltip=[alt.Tooltip("date:T", title="Date", format="%b %d, %Y"),
-                 alt.Tooltip("value:Q", title=label, format=".1f")])
-    chart = (base.mark_bar(color=color, size=14, cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
-             if bars else base.mark_line(color=color, point=True, strokeWidth=2.5))
-    st.altair_chart(chart.properties(height=height).configure_view(stroke=None), use_container_width=True)
+        x=alt.X(
+            "date:T",
+            title=None,
+            axis=alt.Axis(
+                format="%b %d",
+                tickCount=5,
+                labelAngle=0,
+                labelColor="#D8DCEE",
+                titleColor="#D8DCEE",
+                domainColor="#65708C",
+                tickColor="#65708C",
+            ),
+        ),
+        y=alt.Y(
+            "value:Q",
+            title=label,
+            axis=alt.Axis(
+                labelColor="#D8DCEE",
+                titleColor="#D8DCEE",
+                domainColor="#65708C",
+                tickColor="#65708C",
+                grid=True,
+                gridColor="#3B4561",
+                gridOpacity=0.75,
+                labelPadding=7,
+                titlePadding=10,
+            ),
+        ),
+        tooltip=[
+            alt.Tooltip("date:T", title="Date", format="%b %d, %Y"),
+            alt.Tooltip("value:Q", title=label, format=",.1f"),
+        ],
+    )
+
+    if bars:
+        chart = base.mark_bar(
+            color=color,
+            size=14,
+            cornerRadiusTopLeft=4,
+            cornerRadiusTopRight=4,
+        )
+    else:
+        chart = base.mark_line(
+            color=color,
+            point=alt.OverlayMarkDef(
+                filled=True,
+                fill=color,
+                stroke="#F3F1FA",
+                strokeWidth=1.5,
+                size=65,
+            ),
+            strokeWidth=3,
+        )
+
+    chart = (
+        chart.properties(
+            height=height,
+            background="transparent",
+        )
+        .configure_view(
+            stroke=None,
+            fill="transparent",
+        )
+        .configure_axis(
+            labelFont="sans-serif",
+            titleFont="sans-serif",
+            labelFontSize=11,
+            titleFontSize=12,
+            titleFontWeight=600,
+        )
+        .configure_legend(
+            labelColor="#D8DCEE",
+            titleColor="#F3F1FA",
+        )
+        .configure_title(
+            color="#F3F1FA",
+            font="sans-serif",
+        )
+    )
+
+    st.altair_chart(chart, use_container_width=True, theme=None)
 
 
 def relay_dashboard_activity(db_path):
@@ -679,26 +1073,246 @@ def relay_dashboard_activity(db_path):
                 st.caption(_workout_summary(w))
 
 
+# page for connecting, replacing or removing a garmin code
+def render_garmin_connection(client_name: str) -> None:
+    st.subheader("Connect Garmin")
+    flash = st.session_state.pop("garmin_flash", None)
+    if flash:
+        st.success(flash)
+
+    own_key = has_own_garmin_key(client_name)
+    if own_key:
+        st.success("Your Garmin account is connected.")
+    elif CLIENT_DBS.get(client_name):
+        st.info("Your workouts come from the app's default Garmin account.")
+    else:
+        st.info("No Garmin account is connected yet. Add your Garmin API code below to see your workouts here.")
+
+    with st.form(f"garmin_form_{client_name}", clear_on_submit=True):
+        key = st.text_input("Garmin API code", type="password")
+        submitted = st.form_submit_button("Replace code" if own_key else "Connect Garmin")
+    if own_key:
+        st.caption("Replacing your code downloads your Garmin data again from scratch.")
+    else:
+        st.caption("Your code is stored encrypted and only used to sync your Garmin data.")
+    if submitted:
+        if not key.strip():
+            st.error("Enter your Garmin API code.")
+        else:
+            with st.spinner("Connecting to Garmin..."):
+                error = connect_garmin(client_name, key.strip())
+            if error:
+                st.error(error)
+            else:
+                st.session_state["garmin_flash"] = "Connected! Your workouts are syncing in the background."
+                st.rerun()
+
+    if own_key:
+        st.button("Sync now", key=f"sync_now_{client_name}", on_click=start_background_sync, args=(client_name,))
+        with st.expander("Disconnect Garmin"):
+            st.write("This removes your saved code and deletes your synced Garmin data from this app. "
+                     "Your coach's past feedback stays.")
+            if st.button("Disconnect and delete my Garmin data", key=f"disconnect_{client_name}"):
+                error = disconnect_garmin(client_name)
+                if error:
+                    st.error(error)
+                else:
+                    st.session_state["garmin_flash"] = "Garmin disconnected and your synced data was removed."
+                    st.rerun()
+
+# thresholds for the load ratio (training load of the last 7 days compared with your usual week)
+LOAD_LOW = 0.8
+LOAD_HIGH = 1.3
+LOAD_VERY_HIGH = 1.5
+
+# turn the load ratio and recovery data into plain advice on resting or training
+def readiness_advice(ctx: Optional[dict]) -> dict:
+    if not ctx:
+        return {"level": "unknown", "icon": "⚪", "color": "gray", "headline": "We couldn't load your training data",
+                "advice": "Try again in a moment, or check that your Garmin account is connected.", "reasons": []}
+    ratio = ctx.get("load_ratio")
+    if ratio is None:
+        return {"level": "unknown", "icon": "⚪", "color": "gray", "headline": "Not enough training history yet",
+                "advice": "After a few weeks of workouts, we can compare your recent load with your usual "
+                          "and suggest when to rest or push.", "reasons": []}
+    week = ctx.get("last_7_days") or {}
+    usual = (ctx.get("last_42_days") or {}).get("weekly_avg_load")
+    reasons = [f"Your training load over the last 7 days is {week.get('training_load', '—')}, compared with your "
+               f"usual {usual if usual is not None else '—'} per week (ratio {ratio:.2f})."]
+    if ratio < LOAD_LOW:
+        level = "build"
+    elif ratio <= LOAD_HIGH:
+        level = "steady"
+    elif ratio <= LOAD_VERY_HIGH:
+        level = "ease"
+    else:
+        level = "rest"
+
+    rec = ctx.get("recovery") or {}
+    flags = []
+    if rec.get("sleep_hours") is not None and rec["sleep_hours"] < 6:
+        flags.append(f"You slept {rec['sleep_hours']:.1f} hours last night.")
+    if rec.get("hrv_vs_normal") == "below":
+        flags.append("Your HRV is below your normal range.")
+    if rec.get("resting_hr_vs_avg") is not None and rec["resting_hr_vs_avg"] >= 5:
+        flags.append(f"Your resting heart rate is {rec['resting_hr_vs_avg']:.0f} bpm above your 30-day average.")
+    if rec.get("body_battery_peak") is not None and rec["body_battery_peak"] < 50:
+        flags.append(f"Your Body Battery only reached {rec['body_battery_peak']:.0f}.")
+    reasons += flags
+    if len(flags) >= 2:
+        level = {"build": "steady", "steady": "ease", "ease": "rest", "rest": "rest"}[level]
+
+    icon, color, headline, advice = {
+        "build": ("🔵", "blue", "Room to build",
+                  "Your load is lower than usual. If you feel good, you can add a normal session or two."),
+        "steady": ("🟢", "green", "Stick to your routine",
+                   "Your load is in line with your usual training. Keep following your plan and your coach's advice."),
+        "ease": ("🟡", "orange", "Ease off a little",
+                 "Your recent load is higher than usual, or your recovery signals are off. Keep your next "
+                 "sessions easy and focus on sleep, food and recovery."),
+        "rest": ("🔴", "red", "Prioritize rest",
+                 "Your load is much higher than usual, or several recovery signals are off. Take a rest day or "
+                 "very light activity, and check in with your coach before any hard session."),
+    }[level]
+    if len(flags) == 1 and level in ("build", "steady"):
+        advice += " One recovery signal is off, so keep today's session light."
+    return {"level": level, "icon": icon, "color": color, "headline": headline, "advice": advice, "reasons": reasons}
+
+# get a client's training context for today
+def current_context(client: str) -> Optional[dict]:
+    return load_context(client, {"start_time_local": None})
+
+# page that sums up recent training and what the coach recommends
+def render_summary(client_name: str, trainer_name: str, db_path: Optional[str]) -> None:
+    if not db_path:
+        st.info("Your training summary will appear here once your Garmin account is connected. "
+                "You can add it under Connect Garmin.")
+        return
+    workouts = get_workouts(db_path, limit=None)
+    if not workouts:
+        st.info("No workouts synced yet. Once your data is synced, your summary will show up here.")
+        return
+    df = _history_frame(workouts)
+    by_id = {w["activity_id"]: w for w in workouts}
+    feedback = get_feedback_map(client_name)
+
+    # everything the coach has recommended: workout feedback and updates published in the AI chat
+    recs = []
+    for f in feedback.values():
+        if f["status"] != "Approved":
+            continue
+        w = by_id.get(f["activity_id"])
+        about = (f"on your {pretty_type(w['activity_type']).lower()} workout from "
+                 f"{(w['start_time_local'] or '')[:10]}") if w else ""
+        recs.append({"when": datetime.fromisoformat(f["updated_at"]), "text": f["final_text"],
+                     "trainer": f["trainer"], "about": about})
+    try:
+        for e in coach_store.list_client(client_name):
+            if e["edited_answer"]:
+                recs.append({"when": datetime.fromisoformat(e["edited_at"]).astimezone().replace(tzinfo=None),
+                             "text": e["edited_answer"], "trainer": e["edited_by"],
+                             "about": f"in reply to your question: {e['question'][:60]}"})
+    except Exception:
+        logging.exception("Could not load trainer updates for %s", client_name)
+    recs.sort(key=lambda r: r["when"], reverse=True)
+    reviewed_ids = {f["activity_id"] for f in feedback.values() if f["status"] == "Approved"}
+
+    st.subheader("Your next steps")
+    if recs:
+        top = recs[0]
+        with st.container(border=True):
+            st.write(top["text"])
+            st.caption(f"From {top['trainer']} · {top['when']:%Y-%m-%d}" + (f" · {top['about']}" if top["about"] else ""))
+        if workouts[0]["activity_id"] not in reviewed_ids:
+            st.info("Your latest workout hasn't been reviewed yet, so these next steps come from an earlier review.")
+    else:
+        st.info(f"{trainer_name} hasn't sent any recommendations yet. They will show up here after your first review.")
+
+    st.subheader("Rest or train?")
+    advice = readiness_advice(current_context(client_name))
+    with st.container(border=True):
+        st.markdown(f"**:{advice['color']}[{advice['icon']} {advice['headline']}]**")
+        st.write(advice["advice"])
+        for reason in advice["reasons"]:
+            st.caption(f"• {reason}")
+    st.caption("This is automatic guidance from your recent training load, not medical advice. If your coach "
+               "tells you something different, follow your coach. If you feel unwell or have pain, stop and check in.")
+
+    st.subheader("Training at a glance")
+    span = st.radio("Period", ["Last 7 days", "Last 30 days"], horizontal=True,
+                    key=f"summary_span_{client_name}", label_visibility="collapsed")
+    days = 7 if span == "Last 7 days" else 30
+    today = pd.Timestamp.now().normalize()
+    start = today - pd.Timedelta(days=days - 1)
+    now_df = df[(df["date"] >= start) & (df["date"] < today + pd.Timedelta(days=1))]
+    before_df = df[(df["date"] >= start - pd.Timedelta(days=days)) & (df["date"] < start)]
+
+    def totals(d):
+        load = d["training_load"].sum() if d["training_load"].notna().any() else None
+        return len(d), d["distance_km"].sum(), d["duration_min"].sum() / 60, load
+    now_t, before_t = totals(now_df), totals(before_df)
+    m = st.columns(4)
+    m[0].metric("Workouts", now_t[0], f"{now_t[0] - before_t[0]:+d} vs previous {days} days", delta_color="off")
+    m[1].metric("Distance", f"{now_t[1]:.1f} km", f"{now_t[1] - before_t[1]:+.1f} km", delta_color="off")
+    m[2].metric("Time", f"{now_t[2]:.1f} h", f"{now_t[2] - before_t[2]:+.1f} h", delta_color="off")
+    if now_t[3] is None:
+        m[3].metric("Training load", "—")
+    else:
+        m[3].metric("Training load", f"{now_t[3]:.0f}", f"{now_t[3] - (before_t[3] or 0):+.0f}", delta_color="off")
+    if now_df.empty:
+        st.caption(f"No workouts recorded in the last {days} days.")
+    else:
+        st.caption(f"Compared with the {days} days before.")
+
+    st.subheader("Recent workouts")
+    rows = []
+    for w in workouts[:5]:
+        f = feedback.get(w["activity_id"])
+        rows.append({
+            "Date": (w["start_time_local"] or "")[:10],
+            "Type": pretty_type(w["activity_type"]),
+            "Distance (km)": round(w["distance_m"] / 1000, 2) if w["distance_m"] else None,
+            "Duration": fmt_duration(w["moving_duration_s"]),
+            "Coach feedback": "✅ Sent" if f and f["status"] == "Approved" else "⏳ Waiting",
+        })
+    show_table(pd.DataFrame(rows))
+
+    if len(recs) > 1:
+        st.subheader("Earlier recommendations")
+        for r in recs[1:5]:
+            with st.container(border=True):
+                st.write(r["text"])
+                st.caption(f"From {r['trainer']} · {r['when']:%Y-%m-%d}" + (f" · {r['about']}" if r["about"] else ""))
+        st.caption("You can see all of your coach's feedback under Coach Feedback.")
+
 # display client portal
 def render_client_portal(client_name: str, trainer_name: str):
 
     view = st.sidebar.radio(
         "Navigation",
-        ["Latest Workout", "Coach Feedback", "History", "AI Coach Chat", "Message Trainer"],
+        ["Summary", "Latest Workout", "Coach Feedback", "History", "AI Coach Chat", "Message Trainer", "Connect Garmin", "Change Trainer"],
         key=f"client_view_{client_name}",
     )
-    if view == "Latest Workout":
+    if view == "Summary":
         relay_hero("Athlete workspace", f"Welcome, {client_name}.", f"Your training, insights and coaching — connected. Your coach: {trainer_name}.")
+    elif view == "Latest Workout":
+        relay_hero("Athlete workspace", "Your latest workout", f"The most recent session from your Garmin data. Your coach: {trainer_name}.")
     elif view == "History":
         relay_hero("Performance analytics", "Your training history", "Explore your activity, distance and training load.")
     elif view == "Coach Feedback":
         relay_hero("Human coaching", "Coach feedback", f"Personal guidance from {trainer_name}.")
     elif view == "Message Trainer":
         relay_hero("Human coaching", "Your trainer", f"Stay connected with {trainer_name}.")
+    elif view == "Connect Garmin":
+        relay_hero("Your data", "Connect Garmin", "Link your Garmin account so your workouts sync automatically.")
     db_path = CLIENT_DBS.get(client_name)
     latest_list = get_workouts(db_path, limit=1) if db_path else []
 
-    if view == "Latest Workout":
+    if view == "Change Trainer":
+        render_change_trainer(client_name, trainer_name)
+    elif view == "Summary":
+        render_summary(client_name, trainer_name, db_path)
+    elif view == "Latest Workout":
         if not latest_list:
             st.info("No workouts synced yet. Once your data is synced, it will show up here.")
             return
@@ -728,6 +1342,8 @@ def render_client_portal(client_name: str, trainer_name: str):
         render_ai_coach_chat(client_name, db_path)
     elif view == "Message Trainer":
         render_direct_messages(trainer_name, client_name, client_name)
+    elif view == "Connect Garmin":
+        render_garmin_connection(client_name)
 
 # RAG integration: lazily load the embedding model and FAISS index once.
 @st.cache_resource(show_spinner="Loading AI coaching knowledge base...")
@@ -925,9 +1541,12 @@ def render_trainer_knowledge(trainer_name):
 def render_trainer_dashboard(trainer_name: str, roster: dict):
     st.markdown("""<style>
     .relay-hero {padding:16px 24px;margin-bottom:10px;}
-    textarea:disabled {opacity:1!important;color:#d1cce4!important;-webkit-text-fill-color:#d1cce4!important;}
+    textarea:disabled {opacity:1!important;color:#D8DCEE!important;-webkit-text-fill-color:#D8DCEE!important;background:#20263B!important;}
     </style>""", unsafe_allow_html=True)
     relay_hero("Trainer workspace", f"Welcome, {trainer_name}.", "Review training, refine AI guidance and stay connected with your clients.")
+    if st.sidebar.checkbox("Edit my coaching profile", key=f"profile_{trainer_name}"):
+        render_trainer_profile(trainer_name)
+        return
     clients = roster.get(trainer_name, [])
     if not clients:
         st.info("No clients have selected you as their coach yet.")
@@ -1048,7 +1667,7 @@ def _render_history(client: str, db_path: str, trainer_name: str) -> None:
 
     c1, c2 = st.columns([2, 1])
     types = sorted({r["Type"] for r in rows})
-    picked = c1.multiselect("Activity type (leave empty for all)", types, key=f"hist_types_{client}")
+    picked = c1.multiselect("Activity type", types, key=f"hist_types_{client}")
     status = c2.radio("Show", ["All", "Reviewed", "Needs review"], key=f"hist_status_{client}")
 
     shown = [r for r in rows
