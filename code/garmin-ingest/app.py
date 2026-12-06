@@ -29,7 +29,7 @@ PEOPLE = {
 
 # setup databases
 CLIENT_DBS = {
-    "Blake": str(APP_DIR.parent / "garmin.db"),
+    "Blake": str(APP_DIR / "data" / "garmin.db"),
 }
 FEEDBACK_DB = str(APP_DIR / "data" / "feedback.db")
 
@@ -1396,6 +1396,11 @@ def render_ai_coach_chat(client_name: str, db_path: Optional[str]):
             st.markdown("**:violet[Relay! AI Coach]**")
             st.markdown(item["ai_answer"])
             st.caption("AI-generated guidance")
+            used = __import__('json').loads(item.get("examples_json") or "[]")
+            if used:
+                with st.expander(f"Learned from {len(used)} past trainer correction(s)"):
+                    for ex in used:
+                        st.write(f"• \"{ex['question']}\" (similarity {ex['similarity']})")
             _show_sources(__import__('json').loads(item["sources_json"]))
         if item["edited_answer"]:
             with st.chat_message("assistant", avatar="👤"):
@@ -1404,6 +1409,7 @@ def render_ai_coach_chat(client_name: str, db_path: Optional[str]):
                 st.caption(f"Published {item['edited_at']}")
     if unseen:
         coach_store.mark_seen(client_name)
+    _watch_for_trainer_updates(client_name)
     question = st.chat_input("Ask about workouts, recovery, or training...", key=f"ai_chat_input_{client_name}")
     if not question:
         return
@@ -1421,8 +1427,11 @@ def render_ai_coach_chat(client_name: str, db_path: Optional[str]):
                     history.extend([{'role':'user','content':e['question']},
                                     {'role':'assistant','content':e['edited_answer'] or e['ai_answer']}])
                 approved = coach_store.notes(trainer, approved_only=True) if trainer else []
-                result = engine.answer(question, athlete, history=history, trainer_notes=approved)
-                coach_store.add(client_name, trainer or '', question, result['answer'], result['sources'])
+                past_corrections = coach_store.corrections(trainer) if trainer else []
+                result = engine.answer(question, athlete, history=history,
+                                       trainer_notes=approved, corrections=past_corrections)
+                coach_store.add(client_name, trainer or '', question, result['answer'], result['sources'],
+                                examples=result.get('corrections_used'))
             except Exception as exc:
                 logging.exception("AI coach failed for %s", client_name)
                 st.error("AI coach is temporarily unavailable. Your question was not saved.")
@@ -1446,6 +1455,20 @@ def trainer_panel_label(title, subtitle, human=False):
 
 
 def render_ai_review(trainer_name, client_name):
+    scores = coach_store.edit_scores(trainer_name)
+    if scores:
+        df = pd.DataFrame(scores)
+        df["used_corrections"] = df["examples_json"].fillna("[]").map(lambda s: s != "[]")
+        with st.expander("📈 How well the AI matches your coaching", expanded=False):
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Answers reviewed", len(df))
+            c2.metric("Avg. match", f"{df['edit_score'].mean():.0%}")
+            learned = df[df["used_corrections"]]["edit_score"]
+            c3.metric("Match when learning from you",
+                      f"{learned.mean():.0%}" if len(learned) else "–")
+            st.line_chart(df.set_index("edited_at")["edit_score"])
+            st.caption("100% means you published the AI answer unchanged. "
+                       "Higher over time means the AI is learning your style.")
     st.subheader("AI Coaching Review")
     st.caption("Clients receive AI replies immediately. Publishing an edit adds a trainer update to their chat.")
     if not is_coach_of(trainer_name, client_name):
@@ -1770,6 +1793,12 @@ def render_client_workouts(trainer_name, client, db_path, workouts, pending=0, v
               args=(trainer_name, client, aid, draft, ids, sel_key, active_key, edit_key))
     if existing and existing["status"] == "Approved":
         st.caption(f"Last sent {existing['updated_at']}")
+
+@st.fragment(run_every="10s")
+def _watch_for_trainer_updates(client_name: str):
+    """Every 10 seconds, check for new trainer updates; if there are any, refresh the page to show them."""
+    if coach_store.unseen_count(client_name):
+        st.rerun()
 
 if __name__ == "__main__":
     main()

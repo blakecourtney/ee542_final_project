@@ -2,6 +2,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+DEFAULT_DB_PATH = Path(__file__).resolve().parents[1] / "data" / "garmin.db"
+
 #libraries for testing
 #from .api import make_client, iter_all_activities
 

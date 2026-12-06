@@ -4,8 +4,9 @@ from .api import make_client, iter_all_activities, fetch_sleep, fetch_hrv, fetch
 from .store import connect, upsert_activity, has_activity, upsert_sleep, upsert_hrv, upsert_daily
 from datetime import date, timedelta
 import time
+from .store import DEFAULT_DB_PATH
 
-DB_PATH = "data/garmin.db"
+DB_PATH = DEFAULT_DB_PATH
 
 CHUNK_DAYS = 30      # the sleep endpoint refuses ranges much over 31 days
 REFRESH_DAYS = 3     # recent days are re-fetched because they may have been partial
@@ -58,10 +59,10 @@ def sync_health(client, conn) -> int:
         start = end + timedelta(days=1)          # the day after this chunk's end
     return len(days)
 
-def run_sync(full: bool = False) -> dict:
+def run_sync(full: bool = False, db_path=DEFAULT_DB_PATH) -> dict:
     """Sync activities and daily health."""
     client = make_client()
-    conn = connect(DB_PATH)
+    conn = connect(str(db_path))
     try:
         activities = sync_summaries(client, conn, full=full)
         days = sync_health(client, conn)
