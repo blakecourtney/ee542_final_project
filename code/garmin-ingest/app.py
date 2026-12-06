@@ -1,4 +1,7 @@
+import base64
+from dataclasses import dataclass
 import hashlib
+import io
 import json
 import hmac
 import logging
@@ -39,6 +42,16 @@ RECENT = 10
 # types of activities that should show pace
 RUN_TYPES = {"running", "track_running", "treadmill_running", "trail_running"}
 
+ALLOWED_AVATAR_EXTS = ("png", "jpg", "jpeg", "webp")
+MAX_AVATAR_BYTES = 2_000_000
+
+
+@dataclass(frozen=True)
+class DraftResult:
+    text: str
+    voice_applied: bool = False
+
+
 # get garmin database
 def _open_garmin(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
@@ -62,13 +75,96 @@ def get_workouts(db_path: str, limit: Optional[int] = RECENT) -> List[dict]:
         conn.close()
     return [dict(r) for r in rows]
 
-# get recommendation (using recommend.py and analyze.py)
-def draft_feedback(db_path: str, w: dict) -> str:
-    conn = _open_garmin(db_path)
+
+def _trainer_profile_row(trainer: Optional[str]) -> Optional[dict]:
+    if not trainer:
+        return None
+    conn = _feedback_conn()
     try:
-        return "\n".join(recommend(analyze(conn, w["activity_type"])))
+        row = conn.execute(
+            "SELECT program, specialties, description, unique_approach FROM trainer_profiles WHERE trainer = ?",
+            (trainer,),
+        ).fetchone()
+        return dict(row) if row else None
     finally:
         conn.close()
+
+
+def _build_trainer_voice_spec(trainer: Optional[str]) -> Optional[dict]:
+    if not trainer:
+        return None
+    profile = _trainer_profile_row(trainer) or {}
+    notes = []
+    try:
+        notes = coach_store.notes(trainer, approved_only=True)
+    except Exception:
+        logging.exception("Could not load approved notes for trainer %s", trainer)
+
+    has_profile = any(
+        (profile.get(k) or "").strip()
+        for k in ("program", "specialties", "description", "unique_approach")
+    )
+    if not has_profile and not notes:
+        return None
+
+    return {
+        "trainer": trainer,
+        "program": (profile.get("program") or "").strip(),
+        "specialties": (profile.get("specialties") or "").strip(),
+        "unique_approach": (profile.get("unique_approach") or "").strip(),
+        "notes": notes[:5],
+    }
+
+
+def _rephrase_with_trainer_voice(base_lines: List[str], voice_spec: dict, workout: dict) -> str:
+    base_text = "\n".join(base_lines)
+    notes_block = "\n".join(
+        f"- {n.get('title') or 'Note'}: {(n.get('content') or '')[:600]}"
+        for n in voice_spec["notes"]
+    )
+    prompt = (
+        "Rephrase the workout feedback below so it sounds like this trainer, "
+        "while keeping every number, metric, and core recommendation accurate.\n\n"
+        f"Trainer: {voice_spec['trainer']}\n"
+        f"Program: {voice_spec['program'] or '—'}\n"
+        f"Specialties: {voice_spec['specialties'] or '—'}\n"
+        f"Coaching approach: {voice_spec['unique_approach'] or '—'}\n"
+        f"Approved notes:\n{notes_block or '—'}\n\n"
+        f"Workout type: {workout.get('activity_type') or 'unknown'}\n"
+        f"Base feedback:\n{base_text}"
+    )
+    engine = _rag_engine()
+    result = engine.answer(
+        prompt,
+        {"activity": workout.get("activity_type")},
+        history=[],
+        trainer_notes=voice_spec["notes"],
+        corrections=[],
+    )
+    return (result.get("answer") or "").strip() or base_text
+
+
+# get recommendation (using recommend.py and analyze.py, rephrased in trainer voice when available)
+def draft_feedback(db_path: str, w: dict, trainer: Optional[str] = None) -> DraftResult:
+    conn = _open_garmin(db_path)
+    try:
+        base_lines = recommend(analyze(conn, w["activity_type"]))
+    finally:
+        conn.close()
+
+    base_text = "\n".join(base_lines)
+    voice_spec = _build_trainer_voice_spec(trainer)
+    if not voice_spec:
+        return DraftResult(text=base_text, voice_applied=False)
+
+    try:
+        rewritten = _rephrase_with_trainer_voice(base_lines, voice_spec, w)
+        if rewritten and rewritten != base_text:
+            return DraftResult(text=rewritten, voice_applied=True)
+        return DraftResult(text=rewritten or base_text, voice_applied=False)
+    except Exception:
+        logging.exception("Failed to rephrase draft feedback for trainer %s", trainer)
+        return DraftResult(text=base_text, voice_applied=False)
 
 # sync new data 
 @st.cache_resource
@@ -592,53 +688,177 @@ def trainer_profiles():
         conn.close()
 
 
-def choose_trainer(key, current=None):
+def _trainer_blurb(profile: dict) -> str:
+    raw = (
+        (profile.get("unique_approach") or "").strip()
+        or (profile.get("specialties") or "").strip()
+        or (profile.get("description") or "").strip()
+        or "Structured coaching focused on steady progress and sustainable recovery."
+    )
+    compact = " ".join(raw.split())
+    if len(compact) <= 135:
+        return compact
+    return compact[:132].rsplit(" ", 1)[0].rstrip(".,;:") + "…"
+
+
+def _trainer_avatar_dir() -> Path:
+    return APP_DIR / "data" / "trainer_avatars"
+
+
+def _trainer_avatar_file(trainer_name: str) -> Optional[Path]:
+    slug = _username_for(trainer_name)
+    avatar_dir = _trainer_avatar_dir()
+    for ext in ALLOWED_AVATAR_EXTS:
+        candidate = avatar_dir / f"{slug}.{ext}"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _save_trainer_avatar(trainer_name: str, uploaded_file) -> None:
+    raw = uploaded_file.getvalue()
+    if len(raw) > MAX_AVATAR_BYTES:
+        raise ValueError("Image exceeds the 2 MB limit.")
+    ext = Path(uploaded_file.name or "").suffix.lower().lstrip(".")
+    if ext == "jpeg":
+        ext = "jpg"
+    if ext not in ALLOWED_AVATAR_EXTS:
+        raise ValueError("Unsupported image format. Use PNG, JPG, or WEBP.")
+
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(raw)) as img:
+            img.verify()
+    except Exception as exc:
+        raise ValueError("Uploaded file is not a valid image.") from exc
+
+    slug = _username_for(trainer_name)
+    avatar_dir = _trainer_avatar_dir()
+    avatar_dir.mkdir(parents=True, exist_ok=True)
+    for old_ext in ALLOWED_AVATAR_EXTS:
+        old_path = avatar_dir / f"{slug}.{old_ext}"
+        if old_path.exists():
+            old_path.unlink(missing_ok=True)
+
+    target = avatar_dir / f"{slug}.{ext}"
+    target.write_bytes(raw)
+
+
+def _trainer_image_src(trainer_name: str) -> str:
+    avatar_file = _trainer_avatar_file(trainer_name)
+    if avatar_file is not None:
+        ext = avatar_file.suffix.lower().lstrip(".")
+        mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
+        encoded = base64.b64encode(avatar_file.read_bytes()).decode("ascii")
+        return f"data:{mime};base64,{encoded}"
+
+    initials = "".join(part[0].upper() for part in trainer_name.split()[:2]) or "T"
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 160 160">'
+        f'<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
+        f'<stop offset="0%" stop-color="#352651"/><stop offset="100%" stop-color="#1b2035"/>'
+        f'</linearGradient></defs>'
+        f'<rect width="160" height="160" rx="24" fill="url(#g)"/>'
+        f'<text x="80" y="94" text-anchor="middle" fill="#e0d2ff" '
+        f'font-family="sans-serif" font-size="48" font-weight="700">{initials}</text>'
+        f'</svg>'
+    )
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode("ascii")
+
+
+def choose_trainer(key, current=None, columns: int = 2):
+    from html import escape
+
     profiles = trainer_profiles()
-    names = [p['trainer'] for p in profiles]
+    names = [p["trainer"] for p in profiles]
     if not names:
         st.info("No trainers are available yet.")
         return None
     selected = st.session_state.get(key)
     if selected not in names or selected == current:
         selected = None
-    for p in profiles:
-        with st.container(border=True):
-            st.subheader(p['trainer'] + (" (current trainer)" if p['trainer'] == current else ""))
-            st.markdown("**" + (p['program'] or "Coaching program") + "**")
-            st.caption(p['specialties'] or "Specialties not provided yet")
-            st.write(p['description'] or "Program description coming soon.")
-            st.markdown("**What makes this program unique**")
-            st.write(p['unique_approach'] or "This trainer has not added their approach yet.")
-            name = p['trainer']
-            if name == current:
-                st.caption("Your current trainer")
-            else:
-                active = selected == name
-                if st.button(
-                    f"Selected: {name}" if active else f"Switch to {name}" if current else f"Choose {name}",
-                    key=f"{key}_card_{name}",
-                    type="primary" if active else "secondary",
-                    use_container_width=True,
-                ):
-                    st.session_state[key] = name
-                    st.rerun()
+
+    cols_per_row = max(1, columns)
+    for start in range(0, len(profiles), cols_per_row):
+        row_profiles = profiles[start : start + cols_per_row]
+        grid_cols = st.columns(cols_per_row)
+        for idx, p in enumerate(row_profiles):
+            name = p["trainer"]
+            is_current = name == current
+            active = selected == name
+            blurb = _trainer_blurb(p)
+            img_src = _trainer_image_src(name)
+
+            with grid_cols[idx]:
+                with st.container(border=True):
+                    st.markdown(
+                        f'<div style="display:flex;gap:14px;align-items:center;margin-bottom:10px;">'
+                        f'<img src="{img_src}" alt="{escape(name)}" '
+                        f'style="width:68px;height:68px;border-radius:14px;object-fit:cover;border:1px solid #51416f;flex-shrink:0;"/>'
+                        f'<div>'
+                        f'<div style="font-size:1.15rem;font-weight:700;color:#f5f3ff;line-height:1.2;">'
+                        f'{escape(name)}{" · Current" if is_current else ""}</div>'
+                        f'<div style="font-size:.9rem;font-weight:600;color:#c6aaff;margin-top:2px;">'
+                        f'{escape(p.get("program") or "Coaching program")}</div>'
+                        f'</div></div>'
+                        f'<p style="color:#d1cce4;font-size:.92rem;line-height:1.45;min-height:2.7rem;margin:0 0 12px;">'
+                        f'{escape(blurb)}</p>',
+                        unsafe_allow_html=True,
+                    )
+                    if is_current:
+                        st.caption("Your current trainer")
+                    else:
+                        if st.button(
+                            f"Selected: {name}" if active else f"Switch to {name}" if current else f"Choose {name}",
+                            key=f"{key}_card_{name}",
+                            type="primary" if active else "secondary",
+                            use_container_width=True,
+                        ):
+                            st.session_state[key] = name
+                            st.rerun()
     return selected
 
 
 def render_trainer_profile(trainer):
+    from html import escape
+
     st.subheader("Your coaching program")
     p = next((p for p in trainer_profiles() if p['trainer'] == trainer), {})
+    img_src = _trainer_image_src(trainer)
+    upload_key = f"trainer_avatar_upload_{trainer}"
+
     with st.form("trainer_profile_form"):
+        st.markdown(
+            f'<div style="display:flex;gap:14px;align-items:center;margin-bottom:12px;">'
+            f'<img src="{img_src}" alt="{escape(trainer)}" '
+            f'style="width:72px;height:72px;border-radius:14px;object-fit:cover;border:1px solid #51416f;flex-shrink:0;"/>'
+            f'<div><div style="font-weight:700;color:#f5f3ff;">Profile photo</div>'
+            f'<div style="color:#aeb3cb;font-size:.85rem;">Shown on the trainer selection grid (PNG, JPG, WEBP · up to 2 MB).</div>'
+            f'</div></div>',
+            unsafe_allow_html=True,
+        )
+        avatar_file = st.file_uploader(
+            "Upload profile photo",
+            type=list(ALLOWED_AVATAR_EXTS),
+            key=upload_key,
+        )
         program = st.text_input("Program name", p.get('program') or "")
         specialties = st.text_input("Specialties", p.get('specialties') or "")
         description = st.text_area("Program description", p.get('description') or "")
         unique = st.text_area("What makes your program unique?", p.get('unique_approach') or "")
         if st.form_submit_button("Save profile", type="primary"):
+            try:
+                if avatar_file is not None:
+                    _save_trainer_avatar(trainer, avatar_file)
+            except ValueError as exc:
+                st.error(str(exc))
+                return
             with _feedback_conn() as conn:
                 conn.execute("INSERT OR REPLACE INTO trainer_profiles VALUES (?, ?, ?, ?, ?)",
                              (trainer, program, specialties, description, unique))
             conn.close()
             st.success("Your profile is now visible to clients.")
+            st.rerun()
 
 
 def render_change_trainer(client, current):
@@ -1396,12 +1616,12 @@ def render_ai_coach_chat(client_name: str, db_path: Optional[str]):
             st.markdown("**:violet[Relay! AI Coach]**")
             st.markdown(item["ai_answer"])
             st.caption("AI-generated guidance")
-            used = __import__('json').loads(item.get("examples_json") or "[]")
+            used = json.loads(item.get("examples_json") or "[]")
             if used:
                 with st.expander(f"Learned from {len(used)} past trainer correction(s)"):
                     for ex in used:
                         st.write(f"• \"{ex['question']}\" (similarity {ex['similarity']})")
-            _show_sources(__import__('json').loads(item["sources_json"]))
+            _show_sources(json.loads(item["sources_json"]))
         if item["edited_answer"]:
             with st.chat_message("assistant", avatar="👤"):
                 st.markdown(f"**:green[Trainer update]** · {item['edited_by']}")
@@ -1532,7 +1752,6 @@ def render_trainer_knowledge(trainer_name):
                 raise ValueError("Document exceeds the 2 MB demo limit.")
             if uploaded.name.lower().endswith('.pdf'):
                 from pypdf import PdfReader
-                import io
                 reader=PdfReader(io.BytesIO(raw))
                 content='\n'.join(page.extract_text() or '' for page in reader.pages[:30])
             else:
@@ -1561,15 +1780,36 @@ def render_trainer_knowledge(trainer_name):
 
 
 # display trainer portal
+# display trainer portal
 def render_trainer_dashboard(trainer_name: str, roster: dict):
     st.markdown("""<style>
     .relay-hero {padding:16px 24px;margin-bottom:10px;}
     textarea:disabled {opacity:1!important;color:#D8DCEE!important;-webkit-text-fill-color:#D8DCEE!important;background:#20263B!important;}
     </style>""", unsafe_allow_html=True)
     relay_hero("Trainer workspace", f"Welcome, {trainer_name}.", "Review training, refine AI guidance and stay connected with your clients.")
-    if st.sidebar.checkbox("Edit my coaching profile", key=f"profile_{trainer_name}"):
+
+    nav_items = [
+        "Review Workouts",
+        "Workout History",
+        "Client Messages",
+        "AI Coaching Review",
+        "AI / Knowledge Base",
+        "Edit Profile",
+    ]
+    nav_key = f"trainer_page_{trainer_name}"
+    if st.session_state.get(nav_key) not in nav_items:
+        st.session_state[nav_key] = nav_items[0]
+
+    page = st.sidebar.radio(
+        "Trainer Navigation",
+        nav_items,
+        key=nav_key,
+    )
+
+    if page == "Edit Profile":
         render_trainer_profile(trainer_name)
         return
+
     clients = roster.get(trainer_name, [])
     if not clients:
         st.info("No clients have selected you as their coach yet.")
@@ -1606,10 +1846,6 @@ def render_trainer_dashboard(trainer_name: str, roster: dict):
         key=radio_key, on_change=remember_client, label_visibility="collapsed",
     )
     st.session_state[active_key] = selected
-    page = st.sidebar.radio(
-        "Trainer Navigation", ["Review Workouts", "Workout History", "Client Messages", "AI Coaching Review", "AI / Knowledge Base"],
-        key=f"trainer_page_{trainer_name}",
-    )
 
     db_path, workouts, pending, show_all = data[selected]
     st.subheader(f"Client: {selected}")
@@ -1776,22 +2012,29 @@ def render_client_workouts(trainer_name, client, db_path, workouts, pending=0, v
     render_context(load_context(client, chosen))
 
     existing = get_feedback(client, aid)
-    draft = (existing or {}).get("ai_draft") or draft_feedback(db_path, chosen)
+    is_approved = bool(existing and existing.get("status") == "Approved")
+    if is_approved and existing.get("ai_draft"):
+        draft = existing["ai_draft"]
+    else:
+        draft = draft_feedback(db_path, chosen, trainer=trainer_name).text
+
+    draft_sig = hashlib.sha256(draft.encode()).hexdigest()[:8]
+    edit_key = f"edit_{client}_{aid}_{draft_sig}"
+    initial_text = (existing.get("final_text") if is_approved else None) or draft
 
     col1, col2 = st.columns(2)
     with col1:
         trainer_panel_label("Relay! AI draft", "Generated from workout analytics · read only")
         st.text_area("AI draft", value=draft, height=150, disabled=True,
-                     key=f"orig_{client}_{aid}", label_visibility="collapsed")
+                     key=f"orig_{client}_{aid}_{draft_sig}", label_visibility="collapsed")
     with col2:
         trainer_panel_label("Your coaching feedback", "Edit and approve before sending", human=True)
-        edit_key = f"edit_{client}_{aid}"
-        st.text_area("Your feedback", value=(existing or {}).get("final_text") or draft, height=150,
+        st.text_area("Your feedback", value=initial_text, height=150,
                      key=edit_key, label_visibility="collapsed")
 
     st.button("Approve & Send", type="primary", key=f"save_{client}_{aid}", on_click=_approve_and_advance,
               args=(trainer_name, client, aid, draft, ids, sel_key, active_key, edit_key))
-    if existing and existing["status"] == "Approved":
+    if is_approved:
         st.caption(f"Last sent {existing['updated_at']}")
 
 @st.fragment(run_every="10s")
