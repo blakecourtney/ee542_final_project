@@ -4,7 +4,7 @@ python-dotenv>=1.0
 fitdecode>=0.10
 
 # Web portal
-streamlit>=1.30
+streamlit>=1.40         # segmented controls + icons used by the new UI
 pandas>=2.0
 
 # RAG chatbot

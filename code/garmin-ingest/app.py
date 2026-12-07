@@ -20,6 +20,7 @@ from garmin_ingest.analytics import analyze
 from garmin_ingest import context as context_mod
 from garmin_ingest.recommend import recommend
 import coach_store
+import ui
 
 # get pathname
 APP_DIR = Path(__file__).resolve().parent 
@@ -359,17 +360,16 @@ if hasattr(st, "fragment"):
         if _sync_jobs().get(client, {}).get("state") != "running":
             st.rerun()
 
-# show sync progress or result in the sidebar
-def show_sync_status(client: str) -> None:
+# sync progress or result for the sidebar: (message, still running?)
+def sync_status(client: str) -> Tuple[Optional[str], bool]:
     job = _sync_jobs().get(client)
     if not job:
-        return
+        return None, False
     if job["state"] == "running":
-        st.sidebar.caption("Syncing your latest workouts...")
         if hasattr(st, "fragment"):
             _wait_for_sync(client)
-    else:
-        st.sidebar.caption(job["msg"])
+        return "Syncing your latest workouts…", True
+    return job["msg"], False
 
 
 # put trainer feedback in database
@@ -498,28 +498,26 @@ def get_direct_messages(trainer: str, client: str) -> List[dict]:
 
 # create message ui
 def render_direct_messages(trainer: str, client: str, current_user: str) -> None:
-    st.subheader(f"Conversation with {'your trainer' if current_user == client else client}")
+    other = trainer if current_user == client else client
     try:
         messages = get_direct_messages(trainer, client)
     except PermissionError as exc:
         st.error(str(exc))
         return
     if not messages:
-        st.info("No messages yet. Start the conversation below.")
-    for item in messages:
-        who = "You" if item["sender"] == current_user else item["sender"]
-        with st.chat_message("user" if item["sender"] == current_user else "assistant"):
-            st.caption(f"{who} · {item['created_at'][:16].replace('T', ' ')}")
-            st.write(item["message"])
-    with st.form(f"direct_message_form_{trainer}_{client}_{current_user}", clear_on_submit=True):
-        message = st.text_area("Message", placeholder="Write a message...", height=90)
-        submitted = st.form_submit_button("Send message")
-    if submitted:
-        if message.strip():
-            send_direct_message(trainer, client, current_user, message)
-            st.rerun()
-        else:
-            st.info("Enter a message before sending.")
+        ui.html(f'<div class="relay-empty">{ui.icon("waving_hand", 36)}<strong>Start the conversation</strong>'
+                f'Send {escape_html(other)} a question about your plan, a workout, or how you\'re feeling.</div>')
+    else:
+        bubbles = []
+        for item in messages:
+            mine = item["sender"] == current_user
+            bubbles.append(ui.bubble(item["message"], mine, "You" if mine else item["sender"],
+                                     ui.nice_date(item["created_at"], with_time=True)))
+        ui.html(f'<div class="relay-thread">{"".join(bubbles)}</div>')
+    message = st.chat_input(f"Message {other}…", key=f"dm_input_{trainer}_{client}_{current_user}")
+    if message and message.strip():
+        send_direct_message(trainer, client, current_user, message)
+        st.rerun()
 
 
 # setup logins
@@ -794,19 +792,21 @@ def choose_trainer(key, current=None, columns: int = 2):
                     st.markdown(
                         f'<div style="display:flex;gap:14px;align-items:center;margin-bottom:10px;">'
                         f'<img src="{img_src}" alt="{escape(name)}" '
-                        f'style="width:68px;height:68px;border-radius:14px;object-fit:cover;border:1px solid #51416f;flex-shrink:0;"/>'
+                        f'style="width:72px;height:72px;border-radius:50%;object-fit:cover;flex-shrink:0;'
+                        f'box-shadow:0 0 0 3px {"#5EEAD4" if is_current else "#3A2D6B"};"/>'
                         f'<div>'
-                        f'<div style="font-size:1.15rem;font-weight:700;color:#f5f3ff;line-height:1.2;">'
-                        f'{escape(name)}{" · Current" if is_current else ""}</div>'
-                        f'<div style="font-size:.9rem;font-weight:600;color:#c6aaff;margin-top:2px;">'
+                        f'<div style="font-family:var(--display);font-size:1.35rem;font-weight:700;color:#F5F1FF;line-height:1.2;">'
+                        f'{escape(name)}</div>'
+                        f'<div style="font-size:.92rem;font-weight:600;color:#A78BFA;margin-top:2px;">'
                         f'{escape(p.get("program") or "Coaching program")}</div>'
-                        f'</div></div>'
-                        f'<p style="color:#d1cce4;font-size:.92rem;line-height:1.45;min-height:2.7rem;margin:0 0 12px;">'
+                        + ('<span class="relay-chip relay-chip-done" style="margin-top:6px">Your coach</span>' if is_current else '')
+                        + f'</div></div>'
+                        f'<p style="color:#DCD3FA;font-size:.95rem;line-height:1.5;min-height:2.9rem;margin:0 0 12px;">'
                         f'{escape(blurb)}</p>',
                         unsafe_allow_html=True,
                     )
                     if is_current:
-                        st.caption("Your current trainer")
+                        st.caption(f"You're training with {name} now.")
                     else:
                         if st.button(
                             f"Selected: {name}" if active else f"Switch to {name}" if current else f"Choose {name}",
@@ -862,8 +862,6 @@ def render_trainer_profile(trainer):
 
 
 def render_change_trainer(client, current):
-    st.subheader("Find your coach")
-    st.caption(f"Your current trainer is {current}.")
     selected = choose_trainer(f"change_trainer_{client}", current)
     if not selected or selected == current:
         return
@@ -1028,7 +1026,7 @@ def render_workout_stats(w: dict) -> None:
 
 # Presentation-only styling. No changes to storage or coaching logic.
 def apply_relay_theme():
-    st.markdown('\n<style>\n:root {color-scheme:dark;}\n.stApp {background: radial-gradient(ellipse at 85% 0%, #24203e 0%, #101323 43%, #101323 100%); color:#f3f1fa;}\n[data-testid="stHeader"] {background:transparent;}\n[data-testid="stSidebar"] {background:#15182b; border-right:1px solid #30334a;}\n[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p {color:#b8bbd0;}\n[data-testid="stSidebar"] [role="radiogroup"] {gap:6px;}\n[data-testid="stSidebar"] [role="radiogroup"] label {padding:8px 10px; border-radius:9px;}\n[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {background:#382b58; border:1px solid #64508e;}\n.block-container {max-width:1350px; padding-top:3.5rem; padding-bottom:3rem;}\nh1,h2,h3 {letter-spacing:-.035em; color:#f5f3ff!important;}\n[data-testid="stCaptionContainer"] {color:#aeb3cb;}\n[data-testid="stMetric"] {background:#1b2035; border:1px solid #343951; border-radius:14px; padding:14px 12px; min-height:110px; box-shadow:0 5px 16px #080a1429;}\n[data-testid="stMetricLabel"] {color:#b9bdd3;}\n[data-testid="stMetricValue"] {font-size:clamp(1.05rem,1.65vw,1.65rem); color:#f5f3ff;}\n[data-testid="stMetricDelta"] {white-space:normal;}\n[data-testid="stVerticalBlockBorderWrapper"], [data-testid="stForm"] {border-color:#363950!important; border-radius:16px!important;}\n[data-testid="stChatMessage"] {background:#1b2035; border:1px solid #343951; border-radius:15px; padding:16px;}\n[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {background:#29213f; border-color:#4c3c70;}\n[data-testid="stExpander"] details {background:#1b2035; border:1px solid #343951; border-radius:12px;}\n.stButton button, .stFormSubmitButton button, .stDownloadButton button {border-radius:10px; font-weight:600; border-color:#51456f;}\n.stButton button:hover, .stFormSubmitButton button:hover {border-color:#b69aff; color:#e3d6ff;}\nbutton[kind="primary"], button[kind="primaryFormSubmit"] {background:#7952ce!important; color:white!important; border-color:#7952ce!important;}\n[data-baseweb="input"], [data-baseweb="textarea"], [data-baseweb="select"] > div {border-radius:10px!important;}\n[data-testid="stAlert"] {border-radius:12px;}\n.relay-hero {padding:24px 28px; border:1px solid #51416f; border-radius:20px; background:linear-gradient(120deg,#25213e,#352651); margin:0 0 22px;}\n.relay-hero h1 {font-size:clamp(1.8rem,3vw,2.65rem); margin:4px 0 8px; padding:0; line-height:1.15;}\n.relay-hero p {color:#d1cce4; margin:0; font-size:1rem;}\n.relay-eyebrow {font-size:.72rem; letter-spacing:.16em; font-weight:700; color:#c6aaff; text-transform:uppercase;}\n.relay-brand {font-size:2.3rem; font-weight:850; letter-spacing:-.07em; font-style:italic; color:#e0d2ff; line-height:1.15;}\n.relay-brand span {color:#ad85ff;}\n.relay-tag {font-size:.8rem; color:#b8bbd0; margin:5px 0 18px;}\n.relay-login {text-align:center; padding:25px 12px 12px;}\n.relay-login .relay-brand {font-size:4rem;}\n.relay-login p {color:#c9c5dc; font-size:1.1rem;}\n</style>\n', unsafe_allow_html=True)
+    ui.apply_theme()
 
 def relay_hero(label, title, subtitle):
     from html import escape
@@ -1047,25 +1045,25 @@ def main():
         render_login()
         return
 
-    st.sidebar.markdown('<div class="relay-brand">Relay<span>!</span></div><div class="relay-tag">Smart coaching. Human connection.</div>', unsafe_allow_html=True)
-    st.sidebar.caption(f"Signed in as **{user['name']}**")
     if user["role"] == "client":
-        show_sync_status(user["name"])
-    if st.sidebar.button("Log out"):
+        trainer = next((t for t, clist in get_roster().items() if user["name"] in clist), None)
+        status, syncing = sync_status(user["name"])
+        ui.sidebar_profile(user["name"], trainer, "client", status, syncing)
+        st.sidebar.write("")
+        if trainer is None:
+            st.error("Your account isn't assigned to a coach yet.")
+        else:
+            render_client_portal(user["name"], trainer)
+    else:
+        ui.sidebar_profile(user["name"], None, "trainer", None, False)
+        st.sidebar.markdown("---")
+        render_trainer_dashboard(user["name"], get_roster())
+
+    st.sidebar.markdown("---")
+    if st.sidebar.button("Log out", icon=":material/logout:"):
         del st.session_state["user"]
         st.session_state.pop("sync_msg", None)
         st.rerun()
-    st.sidebar.markdown("---")
-
-    if user["role"] == "client":
-        trainer = next((t for t, clist in get_roster().items() if user["name"] in clist), None)
-        if trainer is None:
-            st.error("Your account isn't assigned to a coach yet.")
-            return
-        st.sidebar.caption(f"Assigned Coach: **{trainer}**")
-        render_client_portal(user["name"], trainer)
-    else:
-        render_trainer_dashboard(user["name"], get_roster())
 
 # display recent data
 FEED_PAGE = 10
@@ -1092,21 +1090,31 @@ def _more_feedback(limit_key: str, limit: int) -> None:
 def _render_feedback_feed(client: str, db_path: str) -> None:
     sent = [f for f in get_feedback_map(client).values() if f["status"] == "Approved"]
     if not sent:
-        st.info("Your coach hasn't sent any feedback yet.")
+        ui.html(f'<div class="relay-empty">{ui.icon("forum", 32)}<strong>No feedback yet</strong>'
+                'Your coach\'s notes on each workout will collect here.</div>')
         return
     sent.sort(key=lambda f: f["updated_at"], reverse=True)
     by_id = {w["activity_id"]: w for w in get_workouts(db_path, limit=None)}
+
+    types = sorted({pretty_type(by_id[f["activity_id"]]["activity_type"]) for f in sent if f["activity_id"] in by_id})
+    if len(types) > 1:
+        pick = _choice("Activity", ["All"] + types, f"feed_type_{client}", "All")
+        if pick != "All":
+            sent = [f for f in sent if f["activity_id"] in by_id
+                    and pretty_type(by_id[f["activity_id"]]["activity_type"]) == pick]
 
     limit_key = f"feed_limit_{client}"
     limit = st.session_state.get(limit_key, FEED_PAGE)
     for f in sent[:limit]:
         w = by_id.get(f["activity_id"])
-        with st.container(border=True):
-            if w:
-                st.markdown(f"**{pretty_type(w['activity_type'])}** · {(w['start_time_local'] or '')[:10]}")
-                st.caption(_workout_summary(w))
-            st.write(f["final_text"])
-            st.caption(f"From {f['trainer']} · {f['updated_at'][:16].replace('T', ' ')}")
+        head = ""
+        if w:
+            head = (f'<div class="relay-row" style="padding:0 0 14px">{ui.sport_badge(w["activity_type"], 40)}'
+                    f'<div class="relay-row-main"><strong>{escape_html(pretty_type(w["activity_type"]))} · '
+                    f'{escape_html(ui.nice_date(w["start_time_local"]))}</strong>'
+                    f'<span>{escape_html(_workout_summary(w))}</span></div></div>')
+        ui.html(ui.message_card(head + ui.coaching_body(f["final_text"]), f["trainer"],
+                                f"Sent {ui.nice_date(f['updated_at'])}", "coach"))
     if len(sent) > limit:
         st.button("Load more", key=f"feed_more_{client}", on_click=_more_feedback, args=(limit_key, limit))
 
@@ -1128,9 +1136,10 @@ def _render_client_history(client: str, db_path: str) -> None:
         return
     df = _history_frame(workouts)
 
-    c1, c2 = st.columns([1, 2])
+    c1, c2 = st.columns([1, 2], vertical_alignment="bottom")
     pick = c1.selectbox("Activity", ["All activities"] + sorted(df["type"].unique()), key=f"hist_type_{client}")
-    span = c2.radio("Period", list(RANGES), index=1, horizontal=True, key=f"hist_range_{client}")
+    with c2:
+        span = _choice("Period", list(RANGES), f"hist_range_{client}", "90 days")
 
     if pick != "All activities":
         df = df[df["type"] == pick]
@@ -1141,40 +1150,45 @@ def _render_client_history(client: str, db_path: str) -> None:
         st.info("No workouts in this period.")
         return
 
-    m = st.columns(4)
-    m[0].metric("Workouts", len(df))
-    m[1].metric("Distance", f"{df['distance_km'].sum():.1f} km")
-    m[2].metric("Time", f"{df['duration_min'].sum() / 60:.1f} h")
-    m[3].metric("Total load", f"{df['training_load'].sum():.0f}")
+    st.write("")
+    ui.tiles([
+        ui.stat_tile("Workouts", f"{len(df)}", icon_name="event_available", color="#A78BFA"),
+        ui.stat_tile("Distance", f"{df['distance_km'].sum():,.1f} km", icon_name="straighten", color="#7DD3FC"),
+        ui.stat_tile("Time", f"{df['duration_min'].sum() / 60:,.1f} h", icon_name="timer", color="#5EEAD4"),
+        ui.stat_tile("Total load", f"{df['training_load'].sum():,.0f}", icon_name="local_fire_department", color="#FB923C"),
+    ], 4)
 
     weekly = df.set_index("date").resample("W")[["distance_km", "training_load"]].sum()
+    st.write("")
     left, right = st.columns(2)
     with left:
         with st.container(border=True):
-            st.subheader("Weekly distance")
-            relay_chart(weekly["distance_km"], "km")
+            ui.section("Weekly distance", "km")
+            relay_chart(weekly["distance_km"], "km", color="#7DD3FC")
     with right:
         with st.container(border=True):
-            st.subheader("Weekly training load")
-            relay_chart(weekly["training_load"], "Load", color="#5EEAD4")
+            ui.section("Weekly training load")
+            relay_chart(weekly["training_load"], "Load", color="#FB923C")
 
     hr = df.set_index("date")["avg_hr"].dropna()
     if not hr.empty:
-        st.subheader("Average heart rate per workout (bpm)")
-        relay_chart(hr, "bpm", bars=False)
+        with st.container(border=True):
+            ui.section("Average heart rate per workout", "bpm")
+            relay_chart(hr, "bpm", color="#FB7185", bars=False)
 
-    if pick != "All activities": 
+    if pick != "All activities":
         valid = df[(df["distance_km"] > 0) & (df["duration_min"] > 0)].set_index("date")
         if not valid.empty:
-            if df["activity_type"].isin(RUN_TYPES).all():
-                st.subheader("Pace (min/km, lower is faster)")
-                relay_chart(valid["duration_min"] / valid["distance_km"], "min/km", bars=False)
-            else:
-                st.subheader("Average speed (km/h)")
-                relay_chart(valid["distance_km"] / (valid["duration_min"] / 60), "km/h", bars=False)
+            with st.container(border=True):
+                if df["activity_type"].isin(RUN_TYPES).all():
+                    ui.section("Pace", "min/km · lower is faster")
+                    relay_chart(valid["duration_min"] / valid["distance_km"], "min/km", color="#A78BFA", bars=False)
+                else:
+                    ui.section("Average speed", "km/h")
+                    relay_chart(valid["distance_km"] / (valid["duration_min"] / 60), "km/h", color="#A78BFA", bars=False)
 
-def relay_chart(series, label, color="#A78BFA", bars=True, height=210):
-    """Render a high-contrast Altair chart that matches the Relay dark theme."""
+def relay_chart(series, label, color="#A78BFA", bars=True, height=220):
+    """Altair chart in the Relay! palette. Hovering highlights a bar or point and shows its value."""
     import altair as alt
 
     frame = series.rename("value").reset_index()
@@ -1182,92 +1196,34 @@ def relay_chart(series, label, color="#A78BFA", bars=True, height=210):
     frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
     frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
     frame = frame.dropna(subset=["date", "value"]).sort_values("date")
-
     if frame.empty:
         st.info("Not enough data to display this chart.")
         return
 
+    axis = dict(labelColor=ui.MUTED, titleColor=ui.MUTED, domain=False, ticks=False, labelPadding=8)
+    hover = alt.selection_point(on="pointerover", nearest=True, empty=False, clear="pointerout")
     base = alt.Chart(frame).encode(
-        x=alt.X(
-            "date:T",
-            title=None,
-            axis=alt.Axis(
-                format="%b %d",
-                tickCount=5,
-                labelAngle=0,
-                labelColor="#D8DCEE",
-                titleColor="#D8DCEE",
-                domainColor="#65708C",
-                tickColor="#65708C",
-            ),
-        ),
-        y=alt.Y(
-            "value:Q",
-            title=label,
-            axis=alt.Axis(
-                labelColor="#D8DCEE",
-                titleColor="#D8DCEE",
-                domainColor="#65708C",
-                tickColor="#65708C",
-                grid=True,
-                gridColor="#3B4561",
-                gridOpacity=0.75,
-                labelPadding=7,
-                titlePadding=10,
-            ),
-        ),
-        tooltip=[
-            alt.Tooltip("date:T", title="Date", format="%b %d, %Y"),
-            alt.Tooltip("value:Q", title=label, format=",.1f"),
-        ],
+        x=alt.X("date:T", title=None, axis=alt.Axis(format="%b %d", tickCount=5, labelAngle=0, grid=False, **axis)),
+        y=alt.Y("value:Q", title=None, axis=alt.Axis(grid=True, gridColor=ui.LINE, gridOpacity=.6,
+                                                     gridDash=[3, 4], tickCount=4, **axis)),
+        tooltip=[alt.Tooltip("date:T", title="Date", format="%a %b %d, %Y"),
+                 alt.Tooltip("value:Q", title=label, format=",.1f")],
     )
-
     if bars:
-        chart = base.mark_bar(
-            color=color,
-            size=14,
-            cornerRadiusTopLeft=4,
-            cornerRadiusTopRight=4,
-        )
+        bar_hover = alt.selection_point(on="pointerover", clear="pointerout", empty=False)
+        chart = base.mark_bar(color=color, size=14, cornerRadiusTopLeft=5, cornerRadiusTopRight=5).encode(
+            opacity=alt.condition(bar_hover, alt.value(1), alt.value(.85))).add_params(bar_hover)
     else:
-        chart = base.mark_line(
-            color=color,
-            point=alt.OverlayMarkDef(
-                filled=True,
-                fill=color,
-                stroke="#F3F1FA",
-                strokeWidth=1.5,
-                size=65,
-            ),
-            strokeWidth=3,
-        )
-
-    chart = (
-        chart.properties(
-            height=height,
-            background="transparent",
-        )
-        .configure_view(
-            stroke=None,
-            fill="transparent",
-        )
-        .configure_axis(
-            labelFont="sans-serif",
-            titleFont="sans-serif",
-            labelFontSize=11,
-            titleFontSize=12,
-            titleFontWeight=600,
-        )
-        .configure_legend(
-            labelColor="#D8DCEE",
-            titleColor="#F3F1FA",
-        )
-        .configure_title(
-            color="#F3F1FA",
-            font="sans-serif",
-        )
-    )
-
+        area = base.mark_area(line=False, color=alt.Gradient(
+            gradient="linear", x1=1, x2=1, y1=1, y2=0,
+            stops=[alt.GradientStop(color="#00000000", offset=0), alt.GradientStop(color=color + "55", offset=1)]))
+        line = base.mark_line(color=color, strokeWidth=2.5, interpolate="monotone")
+        points = base.mark_point(filled=True, color=color, stroke=ui.INK, strokeWidth=2).encode(
+            size=alt.condition(hover, alt.value(140), alt.value(36))).add_params(hover)
+        chart = area + line + points
+    chart = (chart.properties(height=height, background="transparent")
+             .configure_view(stroke=None, fill="transparent")
+             .configure_axis(labelFont="sans-serif", labelFontSize=11))
     st.altair_chart(chart, use_container_width=True, theme=None)
 
 
@@ -1278,39 +1234,51 @@ def relay_dashboard_activity(db_path):
     end = df["date"].max().normalize()
     start = end - pd.Timedelta(days=27)
     recent = df[df["date"] >= start]
+    st.write("")
     left, right = st.columns([3, 2])
     with left:
         with st.container(border=True):
-            st.subheader("Training activity")
-            st.caption(f"28 days through {end:%b %d, %Y} · recorded workouts")
+            ui.section("Last four weeks", f"minutes per day through {end:%b} {end.day}")
             daily = recent.set_index("date")["duration_min"].resample("D").sum().reindex(pd.date_range(start, end), fill_value=0)
-            relay_chart(daily, "Minutes", height=180)
+            relay_chart(daily, "Minutes", height=190)
     with right:
         with st.container(border=True):
-            st.subheader("Recent sessions")
-            for w in get_workouts(db_path, limit=3):
-                st.markdown(f"**{pretty_type(w['activity_type'])}** · {(w['start_time_local'] or '')[:10]}")
-                st.caption(_workout_summary(w))
+            ui.section("Recent sessions")
+            rows = "".join(
+                f'<div class="relay-row" style="padding:10px 0">{ui.sport_badge(w["activity_type"], 36)}'
+                f'<div class="relay-row-main"><strong>{escape_html(pretty_type(w["activity_type"]))}</strong>'
+                f'<span>{escape_html(ui.nice_date(w["start_time_local"]))} · {escape_html(_workout_summary(w))}</span></div></div>'
+                for w in get_workouts(db_path, limit=4))
+            ui.html(rows)
 
 
 # page for connecting, replacing or removing a garmin code
 def render_garmin_connection(client_name: str) -> None:
-    st.subheader("Connect Garmin")
     flash = st.session_state.pop("garmin_flash", None)
     if flash:
         st.success(flash)
 
     own_key = has_own_garmin_key(client_name)
     if own_key:
-        st.success("Your Garmin account is connected.")
+        state = ("check_circle", "#34D399", "Connected", "Your own Garmin account syncs each time you log in.")
     elif CLIENT_DBS.get(client_name):
-        st.info("Your workouts come from the app's default Garmin account.")
+        state = ("link", "#FBBF24", "Using the demo account", "Your workouts come from the app's default Garmin account.")
     else:
-        st.info("No Garmin account is connected yet. Add your Garmin API code below to see your workouts here.")
+        state = ("link_off", "#FB7185", "Not connected", "Add your Garmin API code below to see your workouts here.")
+    latest = get_workouts(CLIENT_DBS[client_name], limit=1) if CLIENT_DBS.get(client_name) else []
+    last = (f"Latest workout: {ui.nice_date(latest[0]['start_time_local'], with_time=True)}" if latest else "")
+    ui.html(f'<div class="relay-msg" style="display:flex;gap:16px;align-items:center;border-left:4px solid {state[1]}">'
+            f'{ui.icon(state[0], 34, state[1])}<div><strong style="font-size:1.15rem">{state[2]}</strong>'
+            f'<div style="color:var(--muted)">{state[3]}</div>'
+            f'{f"<div style=color:var(--muted);font-size:.85rem;margin-top:4px>{last}</div>" if last else ""}</div></div>')
+    with st.expander("Where do I find my Garmin API code?"):
+        st.markdown("1. Log in at **connect.garmin.com** and open **Settings → Personal API Key**.\n"
+                    "2. Create a key and copy it right away. Garmin only shows it once.\n"
+                    "3. Paste it below. It's stored encrypted and only used to sync your data.")
 
     with st.form(f"garmin_form_{client_name}", clear_on_submit=True):
         key = st.text_input("Garmin API code", type="password")
-        submitted = st.form_submit_button("Replace code" if own_key else "Connect Garmin")
+        submitted = st.form_submit_button("Replace code" if own_key else "Connect Garmin", type="primary")
     if own_key:
         st.caption("Replacing your code downloads your Garmin data again from scratch.")
     else:
@@ -1328,7 +1296,7 @@ def render_garmin_connection(client_name: str) -> None:
                 st.rerun()
 
     if own_key:
-        st.button("Sync now", key=f"sync_now_{client_name}", on_click=start_background_sync, args=(client_name,))
+        st.button("Sync now", icon=":material/sync:", key=f"sync_now_{client_name}", on_click=start_background_sync, args=(client_name,))
         with st.expander("Disconnect Garmin"):
             st.write("This removes your saved code and deletes your synced Garmin data from this app. "
                      "Your coach's past feedback stays.")
@@ -1402,11 +1370,70 @@ def readiness_advice(ctx: Optional[dict]) -> dict:
 def current_context(client: str) -> Optional[dict]:
     return load_context(client, {"start_time_local": None})
 
+# ---------------------------------------------------------------------------
+# Client pages
+# ---------------------------------------------------------------------------
+CLIENT_PAGES = {
+    "Summary": "space_dashboard",
+    "Latest Workout": "directions_run",
+    "Coach Feedback": "forum",
+    "History": "monitoring",
+    "AI Coach Chat": "auto_awesome",
+    "Message Trainer": "chat",
+    "Connect Garmin": "watch",
+    "Change Trainer": "swap_horiz",
+}
+
+
+def _go_to(client_name: str, page: str) -> None:
+    st.session_state[f"client_view_{client_name}"] = page
+
+
+def _choice(label: str, options: list, key: str, default):
+    """Pill-style single choice (segmented control on newer Streamlit, radio otherwise)."""
+    if hasattr(st, "segmented_control"):
+        value = st.segmented_control(label, options, default=default, key=key, label_visibility="collapsed")
+        return value or default
+    return st.radio(label, options, index=options.index(default), horizontal=True, key=key,
+                    label_visibility="collapsed")
+
+
+def _coach_recommendations(client_name: str, by_id: dict, feedback: dict) -> list:
+    """Everything the coach has recommended: workout feedback and updates published in the AI chat."""
+    recs = []
+    for f in feedback.values():
+        if f["status"] != "Approved":
+            continue
+        w = by_id.get(f["activity_id"])
+        about = (f"About your {pretty_type(w['activity_type']).lower()} on "
+                 f"{ui.nice_date(w['start_time_local'])}") if w else ""
+        recs.append({"when": datetime.fromisoformat(f["updated_at"]), "text": f["final_text"],
+                     "trainer": f["trainer"], "about": about})
+    try:
+        for e in coach_store.list_client(client_name):
+            if e["edited_answer"]:
+                recs.append({"when": datetime.fromisoformat(e["edited_at"]).astimezone().replace(tzinfo=None),
+                             "text": e["edited_answer"], "trainer": e["edited_by"],
+                             "about": f"Reply to your question: “{e['question'][:80]}”"})
+    except Exception:
+        logging.exception("Could not load trainer updates for %s", client_name)
+    recs.sort(key=lambda r: r["when"], reverse=True)
+    return recs
+
+
+def _plain_preview(text: str, n: int = 90) -> str:
+    p = ui.parse_coaching(text)
+    body = p["recommendation"] if p else text
+    body = re.sub(r"[*_`#>\[\]]", "", " ".join(body.split()))
+    return body if len(body) <= n else body[:n].rsplit(" ", 1)[0] + "…"
+
+
 # page that sums up recent training and what the coach recommends
 def render_summary(client_name: str, trainer_name: str, db_path: Optional[str]) -> None:
     if not db_path:
-        st.info("Your training summary will appear here once your Garmin account is connected. "
-                "You can add it under Connect Garmin.")
+        ui.html(f'<div class="relay-empty">{ui.icon("watch", 36)}<strong>Connect Garmin to see your summary</strong>'
+                'Your workouts, training load and coach feedback will show up here.</div>')
+        st.button("Connect Garmin", type="primary", on_click=_go_to, args=(client_name, "Connect Garmin"))
         return
     workouts = get_workouts(db_path, limit=None)
     if not workouts:
@@ -1415,52 +1442,36 @@ def render_summary(client_name: str, trainer_name: str, db_path: Optional[str]) 
     df = _history_frame(workouts)
     by_id = {w["activity_id"]: w for w in workouts}
     feedback = get_feedback_map(client_name)
-
-    # everything the coach has recommended: workout feedback and updates published in the AI chat
-    recs = []
-    for f in feedback.values():
-        if f["status"] != "Approved":
-            continue
-        w = by_id.get(f["activity_id"])
-        about = (f"on your {pretty_type(w['activity_type']).lower()} workout from "
-                 f"{(w['start_time_local'] or '')[:10]}") if w else ""
-        recs.append({"when": datetime.fromisoformat(f["updated_at"]), "text": f["final_text"],
-                     "trainer": f["trainer"], "about": about})
-    try:
-        for e in coach_store.list_client(client_name):
-            if e["edited_answer"]:
-                recs.append({"when": datetime.fromisoformat(e["edited_at"]).astimezone().replace(tzinfo=None),
-                             "text": e["edited_answer"], "trainer": e["edited_by"],
-                             "about": f"in reply to your question: {e['question'][:60]}"})
-    except Exception:
-        logging.exception("Could not load trainer updates for %s", client_name)
-    recs.sort(key=lambda r: r["when"], reverse=True)
+    recs = _coach_recommendations(client_name, by_id, feedback)
     reviewed_ids = {f["activity_id"] for f in feedback.values() if f["status"] == "Approved"}
 
-    st.subheader("Your next steps")
+    # 1. Rest or train: the most time-sensitive question, so it leads
+    ctx = current_context(client_name)
+    advice = readiness_advice(ctx)
+    ui.section("Rest or train today?")
+    ui.html(ui.readiness_card(advice, (ctx or {}).get("load_ratio")))
+    ui.html('<p class="relay-fineprint">Automatic guidance from your recent training load, not medical advice. '
+            'If your coach says something different, follow your coach. If you feel unwell or have pain, stop and check in.</p>')
+
+    # 2. Latest word from the coach
+    ui.section(f"Your next step from {trainer_name}")
     if recs:
         top = recs[0]
-        with st.container(border=True):
-            st.write(top["text"])
-            st.caption(f"From {top['trainer']} · {top['when']:%Y-%m-%d}" + (f" · {top['about']}" if top["about"] else ""))
+        about = top["about"]
         if workouts[0]["activity_id"] not in reviewed_ids:
-            st.info("Your latest workout hasn't been reviewed yet, so these next steps come from an earlier review.")
+            about += (" · " if about else "") + "Your latest workout hasn't been reviewed yet."
+        ui.html(ui.message_card(ui.coaching_body(top["text"]), top["trainer"],
+                                ui.relative_day(top["when"]), "coach", about))
     else:
-        st.info(f"{trainer_name} hasn't sent any recommendations yet. They will show up here after your first review.")
+        ui.html(f'<div class="relay-empty">{ui.icon("forum", 32)}<strong>No recommendations yet</strong>'
+                f'{escape_html(trainer_name)} will send next steps after reviewing your first workout.</div>')
 
-    st.subheader("Rest or train?")
-    advice = readiness_advice(current_context(client_name))
-    with st.container(border=True):
-        st.markdown(f"**:{advice['color']}[{advice['icon']} {advice['headline']}]**")
-        st.write(advice["advice"])
-        for reason in advice["reasons"]:
-            st.caption(f"• {reason}")
-    st.caption("This is automatic guidance from your recent training load, not medical advice. If your coach "
-               "tells you something different, follow your coach. If you feel unwell or have pain, stop and check in.")
-
-    st.subheader("Training at a glance")
-    span = st.radio("Period", ["Last 7 days", "Last 30 days"], horizontal=True,
-                    key=f"summary_span_{client_name}", label_visibility="collapsed")
+    # 3. Training at a glance, with a daily sparkline in each tile
+    left, right = st.columns([3, 2], vertical_alignment="bottom")
+    with left:
+        ui.section("Training at a glance")
+    with right:
+        span = _choice("Period", ["Last 7 days", "Last 30 days"], f"summary_span_{client_name}", "Last 7 days")
     days = 7 if span == "Last 7 days" else 30
     today = pd.Timestamp.now().normalize()
     start = today - pd.Timedelta(days=days - 1)
@@ -1471,83 +1482,132 @@ def render_summary(client_name: str, trainer_name: str, db_path: Optional[str]) 
         load = d["training_load"].sum() if d["training_load"].notna().any() else None
         return len(d), d["distance_km"].sum(), d["duration_min"].sum() / 60, load
     now_t, before_t = totals(now_df), totals(before_df)
-    m = st.columns(4)
-    m[0].metric("Workouts", now_t[0], f"{now_t[0] - before_t[0]:+d} vs previous {days} days", delta_color="off")
-    m[1].metric("Distance", f"{now_t[1]:.1f} km", f"{now_t[1] - before_t[1]:+.1f} km", delta_color="off")
-    m[2].metric("Time", f"{now_t[2]:.1f} h", f"{now_t[2] - before_t[2]:+.1f} h", delta_color="off")
+
+    day_index = pd.date_range(start, today)
+    labels = [f"{d:%a %b} {d.day}" for d in day_index]
+    daily = now_df.set_index(now_df["date"].dt.normalize())
+
+    def per_day(col=None, agg="sum", scale=1.0):
+        if daily.empty:
+            return [0] * len(day_index)
+        g = daily.groupby(level=0)
+        series = g.size() if col is None else g[col].sum()
+        return list((series.reindex(day_index, fill_value=0) * scale).values)
+
+    def sign(x):
+        return 1 if x > 0 else -1 if x < 0 else 0
+
+    cmp = f"vs previous {days} days"
+    items = [
+        ui.stat_tile("Workouts", f"{now_t[0]}", f"{now_t[0] - before_t[0]:+d} {cmp}", sign(now_t[0] - before_t[0]),
+                     ui.spark(per_day(), "#A78BFA", labels), "event_available", "#A78BFA"),
+        ui.stat_tile("Distance", f"{now_t[1]:.1f} km", f"{now_t[1] - before_t[1]:+.1f} km", sign(now_t[1] - before_t[1]),
+                     ui.spark(per_day("distance_km"), "#7DD3FC", labels, " km"), "straighten", "#7DD3FC"),
+        ui.stat_tile("Time", f"{now_t[2]:.1f} h", f"{now_t[2] - before_t[2]:+.1f} h", sign(now_t[2] - before_t[2]),
+                     ui.spark(per_day("duration_min", scale=1 / 60), "#5EEAD4", labels, " h"), "timer", "#5EEAD4"),
+    ]
     if now_t[3] is None:
-        m[3].metric("Training load", "—")
+        items.append(ui.stat_tile("Training load", "—", None, 0, "", "local_fire_department", "#FB923C"))
     else:
-        m[3].metric("Training load", f"{now_t[3]:.0f}", f"{now_t[3] - (before_t[3] or 0):+.0f}", delta_color="off")
+        diff = now_t[3] - (before_t[3] or 0)
+        items.append(ui.stat_tile("Training load", f"{now_t[3]:.0f}", f"{diff:+.0f}", sign(diff),
+                                  ui.spark(per_day("training_load"), "#FB923C", labels), "local_fire_department", "#FB923C"))
+    ui.tiles(items, 4)
     if now_df.empty:
         st.caption(f"No workouts recorded in the last {days} days.")
-    else:
-        st.caption(f"Compared with the {days} days before.")
 
-    st.subheader("Recent workouts")
-    rows = []
-    for w in workouts[:5]:
-        f = feedback.get(w["activity_id"])
-        rows.append({
-            "Date": (w["start_time_local"] or "")[:10],
-            "Type": pretty_type(w["activity_type"]),
-            "Distance (km)": round(w["distance_m"] / 1000, 2) if w["distance_m"] else None,
-            "Duration": fmt_duration(w["moving_duration_s"]),
-            "Coach feedback": "✅ Sent" if f and f["status"] == "Approved" else "⏳ Waiting",
-        })
-    show_table(pd.DataFrame(rows))
+    # 4. Recent workouts
+    ui.section("Recent workouts", f"{sum(w['activity_id'] in reviewed_ids for w in workouts[:5])} of the last 5 reviewed")
+    rows = "".join(ui.workout_row(w, _workout_summary(w), w["activity_id"] in reviewed_ids,
+                                  pretty_type(w["activity_type"])) for w in workouts[:5])
+    ui.html(f'<div class="relay-list">{rows}</div>')
+    st.write("")
+    st.button("See all in History", icon=":material/monitoring:", on_click=_go_to, args=(client_name, "History"),
+              key=f"summary_to_history_{client_name}")
 
+    # 5. Earlier recommendations, collapsed so the page stays short
     if len(recs) > 1:
-        st.subheader("Earlier recommendations")
+        ui.section(f"Earlier from {trainer_name}")
         for r in recs[1:5]:
-            with st.container(border=True):
-                st.write(r["text"])
-                st.caption(f"From {r['trainer']} · {r['when']:%Y-%m-%d}" + (f" · {r['about']}" if r["about"] else ""))
-        st.caption("You can see all of your coach's feedback under Coach Feedback.")
+            with st.expander(f"**{r['when']:%b} {r['when'].day}** · {_plain_preview(r['text'])}"):
+                ui.html(ui.coaching_body(r["text"]))
+                if r["about"]:
+                    st.caption(r["about"])
+        st.button("All coach feedback", icon=":material/forum:", on_click=_go_to,
+                  args=(client_name, "Coach Feedback"), key=f"summary_to_feedback_{client_name}")
+
+
+def escape_html(text) -> str:
+    from html import escape
+    return escape(str(text))
+
+
+def render_latest_workout(client_name: str, trainer_name: str, db_path: Optional[str]) -> None:
+    latest_list = get_workouts(db_path, limit=1) if db_path else []
+    if not latest_list:
+        st.info("No workouts synced yet. Once your data is synced, it will show up here.")
+        return
+    w = latest_list[0]
+    when = w["start_time_local"]
+    ui.html(f'<div class="relay-hero-workout">{ui.sport_badge(w["activity_type"], 68)}<div>'
+            f'<h2>{escape_html(pretty_type(w["activity_type"]))}</h2>'
+            f'<p>{escape_html(ui.nice_date(when, with_time=True))} · {escape_html(ui.relative_day(when))}</p></div></div>')
+    pace_label, pace_val = pace_or_speed(w)
+    _, color = ui.sport_style(w["activity_type"])
+    ui.tiles([
+        ui.stat_tile("Distance", fmt_num(w["distance_m"] / 1000 if w["distance_m"] else None, " km", 2), icon_name="straighten", color=color),
+        ui.stat_tile("Duration", fmt_duration(w["moving_duration_s"]), icon_name="timer", color=color),
+        ui.stat_tile(pace_label, pace_val, icon_name="speed", color=color),
+        ui.stat_tile("Avg / max HR", f"{fmt_num(w['avg_hr'])} / {fmt_num(w['max_hr'])}", icon_name="favorite", color="#FB7185"),
+        ui.stat_tile("Training load", fmt_num(w["training_load"]), icon_name="local_fire_department", color="#FB923C"),
+        ui.stat_tile("Aerobic effect", fmt_num(w["aerobic_te"], digits=1), icon_name="trending_up", color="#5EEAD4"),
+    ], 6)
+
+    ui.section(f"What {trainer_name} thinks")
+    fb = get_feedback(client_name, w["activity_id"])
+    if fb and fb["status"] == "Approved":
+        ui.html(ui.message_card(ui.coaching_body(fb["final_text"]), fb["trainer"],
+                                ui.nice_date(fb["updated_at"], with_time=True), "coach"))
+    else:
+        ui.html(f'<div class="relay-empty">{ui.icon("hourglass_top", 32)}<strong>Waiting for {escape_html(trainer_name)}</strong>'
+                'Feedback on this workout will appear here once it has been reviewed.</div>')
+        st.write("")
+        st.button(f"Message {trainer_name}", icon=":material/chat:", on_click=_go_to,
+                  args=(client_name, "Message Trainer"), key=f"latest_msg_{client_name}")
+    relay_dashboard_activity(db_path)
+
 
 # display client portal
 def render_client_portal(client_name: str, trainer_name: str):
-
+    nav_key = f"client_view_{client_name}"
+    if st.session_state.get(nav_key) not in CLIENT_PAGES:
+        st.session_state[nav_key] = "Summary"
     view = st.sidebar.radio(
-        "Navigation",
-        ["Summary", "Latest Workout", "Coach Feedback", "History", "AI Coach Chat", "Message Trainer", "Connect Garmin", "Change Trainer"],
-        key=f"client_view_{client_name}",
+        "Navigation", list(CLIENT_PAGES), key=nav_key, label_visibility="collapsed",
+        format_func=lambda v: f":material/{CLIENT_PAGES[v]}: {v}",
     )
-    if view == "Summary":
-        relay_hero("Athlete workspace", f"Welcome, {client_name}.", f"Your training, insights and coaching — connected. Your coach: {trainer_name}.")
-    elif view == "Latest Workout":
-        relay_hero("Athlete workspace", "Your latest workout", f"The most recent session from your Garmin data. Your coach: {trainer_name}.")
-    elif view == "History":
-        relay_hero("Performance analytics", "Your training history", "Explore your activity, distance and training load.")
-    elif view == "Coach Feedback":
-        relay_hero("Human coaching", "Coach feedback", f"Personal guidance from {trainer_name}.")
-    elif view == "Message Trainer":
-        relay_hero("Human coaching", "Your trainer", f"Stay connected with {trainer_name}.")
-    elif view == "Connect Garmin":
-        relay_hero("Your data", "Connect Garmin", "Link your Garmin account so your workouts sync automatically.")
+    chip = ui.coach_chip(trainer_name, _trainer_image_src(trainer_name) if _trainer_avatar_file(trainer_name) else None)
+    today = datetime.now()
+    headers = {
+        "Summary": (f"Welcome back, {client_name}.", f"{today:%A, %B} {today.day}. Here's where your training stands."),
+        "Latest Workout": ("Your latest workout", "The most recent session from your Garmin."),
+        "Coach Feedback": ("Coach feedback", f"Every note {trainer_name} has sent about your workouts."),
+        "History": ("Training history", "Your activity, distance and training load over time."),
+        "AI Coach Chat": ("AI coach", f"Ask about training and recovery. {trainer_name} can review and update any answer."),
+        "Message Trainer": (f"Messages with {trainer_name}", "A direct line to your coach."),
+        "Connect Garmin": ("Connect Garmin", "Link your Garmin account so your workouts sync automatically."),
+        "Change Trainer": ("Change coach", f"You're currently coached by {trainer_name}."),
+    }
+    title, subtitle = headers[view]
+    ui.page_header(title, subtitle, chip if view in ("Summary", "Coach Feedback", "AI Coach Chat") else "")
     db_path = CLIENT_DBS.get(client_name)
-    latest_list = get_workouts(db_path, limit=1) if db_path else []
 
     if view == "Change Trainer":
         render_change_trainer(client_name, trainer_name)
     elif view == "Summary":
         render_summary(client_name, trainer_name, db_path)
     elif view == "Latest Workout":
-        if not latest_list:
-            st.info("No workouts synced yet. Once your data is synced, it will show up here.")
-            return
-        latest = latest_list[0]
-        st.subheader("Most Recent Workout")
-        with st.container(border=True):
-            render_workout_stats(latest)
-        relay_dashboard_activity(db_path)
-        st.subheader("Coach Feedback")
-        fb = get_feedback(client_name, latest["activity_id"])
-        if fb and fb["status"] == "Approved":
-            st.success(fb["final_text"])
-            st.caption(f"From {fb['trainer']} · {fb['updated_at']}")
-        else:
-            st.info(f"{trainer_name} hasn't reviewed this workout yet.")
+        render_latest_workout(client_name, trainer_name, db_path)
     elif view == "Coach Feedback":
         if db_path:
             _render_feedback_feed(client_name, db_path)
@@ -1595,75 +1655,81 @@ def _show_sources(sources):
                     st.write(title)
 
 
+AI_STARTERS = [
+    "What should my next workout be?",
+    "Am I recovering well enough?",
+    "How do I build endurance safely?",
+]
+
+
+def _ask_starter(client_name: str, question: str) -> None:
+    st.session_state[f"ai_prefill_{client_name}"] = question
+
+
 def render_ai_coach_chat(client_name: str, db_path: Optional[str]):
-    st.subheader("✦ AI Fitness Coach")
-    st.caption("Personalized guidance from your training data, with updates from your assigned trainer.")
     if not db_path:
-        st.warning("No Garmin database is configured for this client.")
+        st.warning("Connect Garmin first so the AI coach can see your training.")
         return
     # Persist conversations in SQLite, not only Streamlit session state.
     exchanges = coach_store.list_client(client_name)
-    if not exchanges:
-        st.info("Start with a question about your training, recovery, or fitness goals.")
     unseen = coach_store.unseen_count(client_name)
     if unseen:
-        st.info(f"You have {unseen} updated coaching recommendation(s) from your trainer.")
+        st.success(f"{unseen} new update(s) from your coach below.", icon=":material/notifications_active:")
     trainer = next((t for t, clients in get_roster().items() if client_name in clients), None)
+
+    if not exchanges:
+        ui.html(f'<div class="relay-empty">{ui.icon("auto_awesome", 36)}<strong>Ask your first question</strong>'
+                'Answers use your Garmin data and sports-science research. Try one of these:</div>')
     for item in exchanges:
-        with st.chat_message("user", avatar="👤"):
-            st.markdown(item["question"])
-        with st.chat_message("assistant", avatar="✨"):
-            st.markdown("**:violet[Relay! AI Coach]**")
-            st.markdown(item["ai_answer"])
-            st.caption("AI-generated guidance")
-            used = json.loads(item.get("examples_json") or "[]")
-            if used:
-                with st.expander(f"Learned from {len(used)} past trainer correction(s)"):
-                    for ex in used:
-                        st.write(f"• \"{ex['question']}\" (similarity {ex['similarity']})")
-            _show_sources(json.loads(item["sources_json"]))
+        ui.html(ui.bubble(item["question"], True, "You", ui.nice_date(item["created_at"], with_time=True)))
+        ui.html(ui.message_card(ui.coaching_body(item["ai_answer"]), "Relay! AI coach", "", "ai"))
+        used = json.loads(item.get("examples_json") or "[]")
+        if used:
+            with st.expander(f"Learned from {len(used)} past trainer correction(s)"):
+                for ex in used:
+                    st.write(f"• \"{ex['question']}\" (similarity {ex['similarity']})")
+        _show_sources(json.loads(item["sources_json"]))
         if item["edited_answer"]:
-            with st.chat_message("assistant", avatar="👤"):
-                st.markdown(f"**:green[Trainer update]** · {item['edited_by']}")
-                st.markdown(item["edited_answer"])
-                st.caption(f"Published {item['edited_at']}")
+            ui.html(ui.message_card(ui.coaching_body(item["edited_answer"]), item["edited_by"] or "Your coach",
+                                    f"Updated {ui.nice_date(item['edited_at'])}", "coach",
+                                    "Your coach reviewed the answer above and sent this update."))
+        st.write("")
     if unseen:
         coach_store.mark_seen(client_name)
     _watch_for_trainer_updates(client_name)
-    question = st.chat_input("Ask about workouts, recovery, or training...", key=f"ai_chat_input_{client_name}")
+
+    # one-tap starter questions
+    starters = st.container(key=f"relay-starters-{client_name}")
+    cols = starters.columns(len(AI_STARTERS))
+    for col, q in zip(cols, AI_STARTERS):
+        col.button(q, key=f"starter_{client_name}_{q}", on_click=_ask_starter, args=(client_name, q),
+                   use_container_width=True)
+
+    typed = st.chat_input("Ask about workouts, recovery, or training…", key=f"ai_chat_input_{client_name}")
+    question = typed or st.session_state.pop(f"ai_prefill_{client_name}", None)
     if not question:
         return
-    with st.chat_message("user", avatar="👤"):
-        st.markdown(question)
-    with st.chat_message("assistant", avatar="✨"):
-        st.markdown("**:violet[Relay! AI Coach]**")
-        with st.spinner("Preparing your recommendation..."):
-            try:
-                engine = _rag_engine()
-                from rag_service import athlete_context_for_db
-                athlete = athlete_context_for_db(db_path, context_mod)
-                history = []
-                for e in exchanges[-3:]:
-                    history.extend([{'role':'user','content':e['question']},
-                                    {'role':'assistant','content':e['edited_answer'] or e['ai_answer']}])
-                approved = coach_store.notes(trainer, approved_only=True) if trainer else []
-                past_corrections = coach_store.corrections(trainer) if trainer else []
-                result = engine.answer(question, athlete, history=history,
-                                       trainer_notes=approved, corrections=past_corrections)
-                coach_store.add(client_name, trainer or '', question, result['answer'], result['sources'],
-                                examples=result.get('corrections_used'))
-            except Exception as exc:
-                logging.exception("AI coach failed for %s", client_name)
-                st.error("AI coach is temporarily unavailable. Your question was not saved.")
-                st.caption(f"Technical details: {type(exc).__name__}: {exc}")
-                return
-        st.markdown(result['answer'])
-        st.caption("AI-generated guidance")
-        _show_sources(result['sources'])
-        if result.get('trainer_sources'):
-            with st.expander("Trainer guidance used"):
-                for note in result['trainer_sources']:
-                    st.write(f"• {note['title']}")
+    ui.html(ui.bubble(question, True, "You", "just now"))
+    with st.spinner("Reading your training data and the research…"):
+        try:
+            engine = _rag_engine()
+            from rag_service import athlete_context_for_db
+            athlete = athlete_context_for_db(db_path, context_mod)
+            history = []
+            for e in exchanges[-3:]:
+                history.extend([{'role':'user','content':e['question']},
+                                {'role':'assistant','content':e['edited_answer'] or e['ai_answer']}])
+            approved = coach_store.notes(trainer, approved_only=True) if trainer else []
+            past_corrections = coach_store.corrections(trainer) if trainer else []
+            result = engine.answer(question, athlete, history=history,
+                                   trainer_notes=approved, corrections=past_corrections)
+            coach_store.add(client_name, trainer or '', question, result['answer'], result['sources'],
+                            examples=result.get('corrections_used'))
+        except Exception as exc:
+            logging.exception("AI coach failed for %s", client_name)
+            st.error("The AI coach isn't available right now, so your question wasn't saved. Try again in a minute.")
+            st.caption(f"Technical details: {type(exc).__name__}: {exc}")
+            return
     st.rerun()
 
 
@@ -1917,51 +1983,118 @@ def _open_in_review(trainer_name: str, client: str, aid: int) -> None:
     st.session_state[f"trainer_page_{trainer_name}"] = "Review Workouts"
 
 # display workout history
+HIST_PAGE = 15
+
+def _history_table_html(rows: List[dict], by_id: dict) -> str:
+    def cell(v, suffix=""):
+        return "—" if v in (None, "", "None") else f"{v}{suffix}"
+    body = []
+    for r in rows:
+        w = by_id[r["_id"]]
+        chip = ('<span class="relay-chip relay-chip-done">' + ui.icon("check", 14) + 'Reviewed</span>' if r["_reviewed"]
+                else '<span class="relay-chip">' + ui.icon("schedule", 14) + 'Needs review</span>')
+        hr = f"{w['avg_hr']:.0f}" if w["avg_hr"] is not None else None
+        body.append(
+            "<tr>"
+            f'<td class="relay-td-date">{escape_html(ui.nice_date(w["start_time_local"]))}</td>'
+            f'<td><div class="relay-td-act">{ui.sport_badge(w["activity_type"], 30)}{escape_html(r["Type"])}</div></td>'
+            f'<td class="num">{escape_html(cell(r["Distance (km)"], " km"))}</td>'
+            f'<td class="num">{escape_html(cell(r["Duration"] if r["Duration"] != "—" else None))}</td>'
+            f'<td class="num">{escape_html(cell(hr))}</td>'
+            f'<td class="num">{escape_html(cell(r["Load"]))}</td>'
+            f"<td>{chip}</td>"
+            f'<td class="relay-td-muted">{escape_html(ui.nice_date(r["Feedback sent"]) if r["Feedback sent"] else "—")}</td>'
+            "</tr>")
+    return ('<div class="relay-table-wrap"><table class="relay-table"><thead><tr>'
+            '<th>Date</th><th>Activity</th><th class="num">Distance</th><th class="num">Time</th>'
+            '<th class="num">Avg HR</th><th class="num">Load</th><th>Status</th><th>Feedback sent</th>'
+            '</tr></thead><tbody>' + "".join(body) + "</tbody></table></div>")
+
+
 def _render_history(client: str, db_path: str, trainer_name: str) -> None:
-    workouts = get_workouts(db_path, limit=None) 
+    workouts = get_workouts(db_path, limit=None)
     if not workouts:
         st.info("No workouts synced for this client yet.")
         return
     rows = _history_rows(workouts, get_feedback_map(client))
+    by_id = {w["activity_id"]: w for w in workouts}
 
-    c1, c2 = st.columns([2, 1])
+    reviewed = [r for r in rows if r["_reviewed"]]
+    last_sent = max((r["Feedback sent"] for r in reviewed), default="")
+    month_ago = (pd.Timestamp.now() - pd.Timedelta(days=30)).strftime("%Y-%m-%d")
+    recent_pending = sum(1 for r in rows if not r["_reviewed"] and r["Date"] >= month_ago)
+    ui.tiles([
+        ui.stat_tile("Workouts", f"{len(rows):,}", icon_name="event_available", color="#A78BFA"),
+        ui.stat_tile("Needs review (30 days)", f"{recent_pending}", icon_name="schedule", color="#FBBF24"),
+        ui.stat_tile("Reviewed", f"{len(reviewed)}", icon_name="task_alt", color="#5EEAD4"),
+        ui.stat_tile("Last feedback sent", ui.nice_date(last_sent) if last_sent else "—", icon_name="send", color="#7DD3FC"),
+    ], 4)
+    st.write("")
+
+    c1, c2 = st.columns([3, 2], vertical_alignment="bottom")
     types = sorted({r["Type"] for r in rows})
-    picked = c1.multiselect("Activity type", types, key=f"hist_types_{client}")
-    status = c2.radio("Show", ["All", "Reviewed", "Needs review"], key=f"hist_status_{client}")
+    picked = c1.multiselect("Activity type", types, key=f"hist_types_{client}", placeholder="All activities")
+    with c2:
+        status = _choice("Show", ["All", "Needs review", "Reviewed"], f"hist_status_{client}", "All")
 
     shown = [r for r in rows
              if (not picked or r["Type"] in picked)
              and (status == "All" or (status == "Reviewed") == r["_reviewed"])]
-    st.caption(f"{len(shown)} of {len(rows)} workouts")
     if not shown:
         st.info("No workouts match these filters.")
         return
 
-    df = pd.DataFrame([{k: v for k, v in r.items() if not k.startswith("_")} for r in shown])
-    show_table(df)
+    limit_key = f"hist_limit_{client}"
+    limit = st.session_state.get(limit_key, HIST_PAGE)
+    ui.section("Workouts", f"Showing {min(limit, len(shown))} of {len(shown)}")
+    ui.html(_history_table_html(shown[:limit], by_id))
+    if len(shown) > limit:
+        st.write("")
+        st.button("Show more", icon=":material/expand_more:", key=f"hist_more_{client}",
+                  on_click=lambda: st.session_state.__setitem__(limit_key, limit + HIST_PAGE * 2))
 
-    by_id = {r["_id"]: r for r in shown}
-    ids = list(by_id)
+    # detail for one workout
+    ui.section("Workout details")
+    shown_by_id = {r["_id"]: r for r in shown}
+    ids = list(shown_by_id)
     open_key = f"hist_open_{client}"
-    if st.session_state.get(open_key) not in by_id:
+    if st.session_state.get(open_key) not in shown_by_id:
         st.session_state.pop(open_key, None)
     aid = st.selectbox("Open a workout", ids, key=open_key,
-                       format_func=lambda i: f"{by_id[i]['Date']} · {by_id[i]['Type']} · {by_id[i]['Status']}")
-    workout = next(w for w in workouts if w["activity_id"] == aid)
-    render_workout_stats(workout)
-
-    f = get_feedback(client, aid)
-    if f and f["status"] == "Approved":
-        st.markdown("**Feedback sent to the client:**")
-        st.success(f["final_text"])
-        st.caption(f"Sent by {f['trainer']} · {f['updated_at']}")
-        if f["ai_draft"]:
-            with st.expander("AI draft that was generated for this workout"):
-                st.text(f["ai_draft"])
-    else:
-        st.info("No feedback has been sent for this workout yet.")
-    st.button("Open in Review to edit", key=f"hist_edit_{client}_{aid}",
-              on_click=_open_in_review, args=(trainer_name, client, aid))
+                       format_func=lambda i: f"{ui.nice_date(by_id[i]['start_time_local'])} · {shown_by_id[i]['Type']}"
+                                             f" · {'Reviewed' if shown_by_id[i]['_reviewed'] else 'Needs review'}")
+    w = by_id[aid]
+    with st.container(border=True):
+        pace_label, pace_val = pace_or_speed(w)
+        _, color = ui.sport_style(w["activity_type"])
+        ui.html(f'<div class="relay-hero-workout">{ui.sport_badge(w["activity_type"], 52)}<div>'
+                f'<h2 style="font-size:1.4rem">{escape_html(pretty_type(w["activity_type"]))}</h2>'
+                f'<p>{escape_html(ui.nice_date(w["start_time_local"], with_time=True))}</p></div></div>')
+        ui.tiles([
+            ui.stat_tile("Distance", fmt_num(w["distance_m"] / 1000 if w["distance_m"] else None, " km", 2), icon_name="straighten", color=color),
+            ui.stat_tile("Duration", fmt_duration(w["moving_duration_s"]), icon_name="timer", color=color),
+            ui.stat_tile(pace_label, pace_val, icon_name="speed", color=color),
+            ui.stat_tile("Avg / max HR", f"{fmt_num(w['avg_hr'])} / {fmt_num(w['max_hr'])}", icon_name="favorite", color="#FB7185"),
+            ui.stat_tile("Training load", fmt_num(w["training_load"]), icon_name="local_fire_department", color="#FB923C"),
+            ui.stat_tile("Aerobic effect", fmt_num(w["aerobic_te"], digits=1), icon_name="trending_up", color="#5EEAD4"),
+        ], 6)
+        st.write("")
+        f = get_feedback(client, aid)
+        if f and f["status"] == "Approved":
+            ui.html(ui.message_card(ui.coaching_body(f["final_text"]), f["trainer"],
+                                    f"Sent {ui.nice_date(f['updated_at'], with_time=True)}", "coach",
+                                    f"This is what {client} sees."))
+            if f["ai_draft"]:
+                with st.expander("AI draft generated for this workout"):
+                    st.text(f["ai_draft"])
+            label = "Edit this feedback"
+        else:
+            ui.html(f'<div class="relay-empty" style="padding:28px">{ui.icon("hourglass_top", 28)}'
+                    f'<strong>No feedback sent yet</strong>{escape_html(client)} is waiting on your review of this workout.</div>')
+            label = "Review this workout"
+        st.write("")
+        st.button(label, type="primary", icon=":material/rate_review:", key=f"hist_edit_{client}_{aid}",
+                  on_click=_open_in_review, args=(trainer_name, client, aid))
 
 # display client workouts
 def render_client_workouts(trainer_name, client, db_path, workouts, pending=0, view="Review"):
