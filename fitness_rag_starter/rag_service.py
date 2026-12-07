@@ -61,6 +61,26 @@ def athlete_context_for_db(db_path, context_module, as_of=None):
         }
 
 
+def _sentences(text):
+    text = re.sub(r'\**\s*(Recommendation|Why|Next step)\s*\**\s*:\s*\**', '\n', text or '', flags=re.I)
+    text = re.sub(r'\*\*|^\s*[-*•]\s+', ' ', text, flags=re.M)
+    return [x.strip() for x in re.split(r'(?<=[.!?])\s+|\n+', text) if len(x.strip()) > 3]
+
+
+def trainer_changes(ai_answer, edited_answer, limit=700):
+    """What the trainer added and removed, sentence by sentence. Edits often land at the end of a
+    long answer, where truncating the two full texts would hide them from the model."""
+    before, after = _sentences(ai_answer), _sentences(edited_answer)
+    norm = lambda x: re.sub(r'\W+', ' ', x.lower()).strip()
+    before_n, after_n = {norm(x) for x in before}, {norm(x) for x in after}
+    added = [x for x in after if norm(x) not in before_n]
+    removed = [x for x in before if norm(x) not in after_n]
+    def clip(items):
+        out = ' '.join(f'"{x}"' for x in items)
+        return out if len(out) <= limit else out[:limit].rsplit(' ', 1)[0] + '…'
+    return clip(added) or 'nothing', clip(removed) or 'nothing'
+
+
 class FitnessRAG:
     def __init__(self):
         index_path = ROOT / 'index_v2' / 'fitness.faiss'
@@ -73,36 +93,55 @@ class FitnessRAG:
             raise ValueError('FAISS vector count does not match chunks.json.')
         self.encoder = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
 
-    def answer(self, question, athlete_context, history=None, trainer_notes=None, corrections=None):
-        question = question.strip()
-        if not question:
-            raise ValueError('Question cannot be empty.')
-        hits = retrieve_diverse(question, self.encoder, self.index, self.docs,
-                                candidate_k=12, final_k=5, max_per_document=3)
-        passages = []
-        sources = []
-        for n, (doc, score) in enumerate(hits, 1):
+    # Prompt budgets, tried in order until the prompt fits the model's context window.
+    # (passages, chars per passage, history turns, chars per turn, chars per rejected draft, chars per approved answer)
+    BUDGETS = [(5, 1900, 6, 1200, 600, 800), (4, 1200, 4, 800, 450, 600),
+               (3, 800, 2, 600, 300, 450), (2, 500, 0, 0, 200, 300)]
+    MIN_ANSWER_TOKENS = 350
+    CHARS_PER_TOKEN = 3.2   # conservative estimate for Llama tokenizers on English text
+
+    def _context_size(self, client):
+        """Context window of the running llama-server (per slot). LLM_CTX overrides; 4096 if unknown."""
+        if getattr(self, '_n_ctx', None):
+            return self._n_ctx
+        n = os.getenv('LLM_CTX')
+        if not n:
+            try:
+                props = client.get(BASE_URL.removesuffix('/v1') + '/props', timeout=5).json()
+                n = (props.get('default_generation_settings') or {}).get('n_ctx') or props.get('n_ctx')
+            except Exception:
+                n = None
+        self._n_ctx = int(n) if n else 4096
+        return self._n_ctx
+
+    def _estimate_tokens(self, messages):
+        return int(sum(len(m['content']) for m in messages) / self.CHARS_PER_TOKEN) + 8 * len(messages)
+
+    def _build_messages(self, question, athlete_context, history, hits, matched_notes, chosen, budget):
+        n_pass, pass_chars, n_turns, turn_chars, draft_chars, answer_chars = budget
+        passages, sources = [], []
+        for n, (doc, score) in enumerate(hits[:n_pass], 1):
             passages.append(f'[{n}] {doc.get("title", "Document")} | {doc.get("section", "")} | '
                             f'Page: {doc.get("page")} | URL: {doc.get("source_url", "")}\n'
-                            f'{doc.get("text", "")[:1900]}')
+                            f'{doc.get("text", "")[:pass_chars]}')
             sources.append({'number': n, 'title': doc.get('title', 'Document'),
                             'url': doc.get('source_url', ''), 'page': doc.get('page'),
                             'score': round(float(score), 3)})
-        matched_notes = self.retrieve_trainer_notes(question, trainer_notes or [])
         notes_text = "\n\n".join(
             f"Trainer note: {n['title']}\n{n['excerpt']}" for n in matched_notes
         ) or "No relevant approved trainer notes found."
-        chosen = self.select_corrections(question, corrections or [])
-        corrections_text = "\n\n".join(
-            f"Example {n}\nQuestion: {c['question']}\n"
-            f"AI draft the trainer REJECTED (do not imitate): {c['ai_answer'][:600]}\n"
-            f"Trainer's approved answer (follow this approach): {c['edited_answer'][:800]}"
-            for n, c in enumerate(chosen, 1)
-        ) or "No similar past corrections."
+        def example(n, c):
+            added, removed = trainer_changes(c['ai_answer'], c['edited_answer'], limit=answer_chars)
+            return (f"Example {n}\nQuestion: {c['question']}\n"
+                    f"The trainer ADDED: {added}\n"
+                    f"The trainer REMOVED: {removed}\n"
+                    f"Trainer's approved answer (follow this approach): {c['edited_answer'][:draft_chars]}")
+        corrections_text = "\n\n".join(example(n, c) for n, c in enumerate(chosen, 1)) or "No similar past corrections."
         messages = [{'role': 'system', 'content': SYSTEM}]
-        for turn in (history or [])[-6:]:
+        turns = (history or [])[-n_turns:] if n_turns else []
+        for turn in turns:
             if turn.get('role') in ('user', 'assistant') and isinstance(turn.get('content'), str):
-                messages.append({'role': turn['role'], 'content': turn['content'][:1200]})
+                messages.append({'role': turn['role'], 'content': turn['content'][:turn_chars]})
         prompt = (
             f'Garmin athlete context (JSON):\n{json.dumps(athlete_context, default=str)}\n\n'
             'How this trainer corrected similar AI answers before. Learn their reasoning, priorities and tone. '
@@ -114,37 +153,70 @@ class FitnessRAG:
             'Reply directly to the athlete using "you". The next step must be an action they can take themselves.'
         )
         messages.append({'role': 'user', 'content': prompt})
+        return messages, sources
+
+    def answer(self, question, athlete_context, history=None, trainer_notes=None, corrections=None):
+        question = question.strip()
+        if not question:
+            raise ValueError('Question cannot be empty.')
+        hits = retrieve_diverse(question, self.encoder, self.index, self.docs,
+                                candidate_k=12, final_k=5, max_per_document=3)
+        matched_notes = self.retrieve_trainer_notes(question, trainer_notes or [])
+        chosen = self.select_corrections(question, corrections or [])
         with httpx.Client(timeout=180) as client:
             model = os.getenv('LLM_MODEL')
             if not model:
                 models = client.get(f'{BASE_URL}/models')
                 models.raise_for_status()
                 model = models.json()['data'][0]['id']
-            response = client.post(f'{BASE_URL}/chat/completions', json={
-                'model': model, 'messages': messages, 'temperature': 0.2, 'max_tokens': 1000,
-            })
-            response.raise_for_status()
+            n_ctx = self._context_size(client)
+
+            # Pick the richest prompt that still leaves room for an answer.
+            start = len(self.BUDGETS) - 1
+            for i, budget in enumerate(self.BUDGETS):
+                messages, _ = self._build_messages(question, athlete_context, history, hits, matched_notes, chosen, budget)
+                if self._estimate_tokens(messages) + self.MIN_ANSWER_TOKENS <= n_ctx - 64:
+                    start = i
+                    break
+
+            response = None
+            for budget in self.BUDGETS[start:]:
+                messages, sources = self._build_messages(question, athlete_context, history, hits, matched_notes, chosen, budget)
+                max_tokens = max(200, min(1000, n_ctx - self._estimate_tokens(messages) - 64))
+                response = client.post(f'{BASE_URL}/chat/completions', json={
+                    'model': model, 'messages': messages, 'temperature': 0.2, 'max_tokens': max_tokens,
+                })
+                # llama-server answers 400 (newer) or 500 (older) when the prompt is too long: shrink and retry
+                if response.status_code in (400, 500) and 'context' in response.text.lower():
+                    logging.warning('Prompt too long for %s-token context; retrying with a smaller budget', n_ctx)
+                    continue
+                break
+            if response.status_code >= 400:
+                raise RuntimeError(f'Local model returned HTTP {response.status_code}: {response.text[:300]}')
             choice = response.json()['choices'][0]
             answer = (choice.get('message', {}).get('content') or '').strip()
             if choice.get('finish_reason') == 'length':
                 # Avoid publishing an incomplete sentence when the model reaches its token cap.
-                continuation = client.post(f'{BASE_URL}/chat/completions', json={
-                    'model': model,
-                    'messages': messages + [
-                        {'role': 'assistant', 'content': answer},
-                        {'role': 'user', 'content': 'Finish the incomplete answer in at most 45 words. Do not restart or repeat it.'},
-                    ],
-                    'temperature': 0.1, 'max_tokens': 160,
-                })
-                continuation.raise_for_status()
-                tail = (continuation.json()['choices'][0].get('message', {}).get('content') or '').strip()
-                if tail:
-                    answer = answer + (' ' if not answer.endswith((' ', '\n')) else '') + tail
+                try:
+                    continuation = client.post(f'{BASE_URL}/chat/completions', json={
+                        'model': model,
+                        'messages': messages + [
+                            {'role': 'assistant', 'content': answer},
+                            {'role': 'user', 'content': 'Finish the incomplete answer in at most 45 words. Do not restart or repeat it.'},
+                        ],
+                        'temperature': 0.1, 'max_tokens': 160,
+                    })
+                    continuation.raise_for_status()
+                    tail = (continuation.json()['choices'][0].get('message', {}).get('content') or '').strip()
+                    if tail:
+                        answer = answer + (' ' if not answer.endswith((' ', '\n')) else '') + tail
+                except httpx.HTTPError:
+                    logging.warning('Could not finish a truncated answer; returning it as is')
             if not answer:
                 raise RuntimeError('Local model returned an empty response.')
         return {
-            'answer': answer, 
-            'sources': sources, ''
+            'answer': answer,
+            'sources': sources,
             'trainer_sources': [{'id': n['id'], 'title': n['title']} for n in matched_notes],
             'corrections_used': [{'id': c['id'], 'question': c['question'], 'similarity': c['similarity']}
                                  for c in chosen],

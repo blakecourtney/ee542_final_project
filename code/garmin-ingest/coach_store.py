@@ -124,7 +124,9 @@ def corrections(trainer: str) -> list[dict]:
               AND edited_answer != ai_answer
             ORDER BY edited_at DESC
         ''', (trainer,)).fetchall()
-    return [dict(r) for r in rows]
+    same = lambda a, b: ' '.join((a or '').split()) == ' '.join((b or '').split())
+    # skip answers published unchanged apart from whitespace: they teach the model nothing
+    return [dict(r) for r in rows if not same(r['ai_answer'], r['edited_answer'])]
 
 def edit_scores(trainer):
     """Every scored, published answer for this trainer, oldest first."""

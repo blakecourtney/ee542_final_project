@@ -51,6 +51,7 @@ MAX_AVATAR_BYTES = 2_000_000
 class DraftResult:
     text: str
     voice_applied: bool = False
+    voice_failed: bool = False
 
 
 # get garmin database
@@ -117,32 +118,62 @@ def _build_trainer_voice_spec(trainer: Optional[str]) -> Optional[dict]:
     }
 
 
+VOICE_SYSTEM = (
+    "You rewrite short workout feedback so it sounds like a specific human coach. "
+    "Speak directly to the athlete as \"you\". Keep every number, metric and recommendation exactly as given; "
+    "do not add new facts, numbers or advice. Format the reply as:\n"
+    "**Recommendation**: one or two sentences.\n**Why**:\n- two or three short bullets\n"
+    "**Next step**: one sentence the athlete can act on.\nStay under 130 words."
+)
+VOICE_RETRY_SECONDS = 120
+
+
+def _llm_base_url() -> str:
+    # same server and env vars as fitness_rag_starter/rag_service.py
+    return os.getenv("LLM_API_BASE", "http://127.0.0.1:8001/v1").rstrip("/")
+
+
 def _rephrase_with_trainer_voice(base_lines: List[str], voice_spec: dict, workout: dict) -> str:
-    base_text = "\n".join(base_lines)
+    """One short call to the local model. No research retrieval: rewording a draft doesn't need it,
+    and it keeps the prompt to a few hundred tokens instead of ~4,000 (which overflowed the context)."""
+    import httpx
+
     notes_block = "\n".join(
-        f"- {n.get('title') or 'Note'}: {(n.get('content') or '')[:600]}"
-        for n in voice_spec["notes"]
+        f"- {n.get('title') or 'Note'}: {' '.join((n.get('content') or '').split())[:300]}"
+        for n in voice_spec["notes"][:3]
     )
     prompt = (
-        "Rephrase the workout feedback below so it sounds like this trainer, "
-        "while keeping every number, metric, and core recommendation accurate.\n\n"
-        f"Trainer: {voice_spec['trainer']}\n"
+        f"Coach: {voice_spec['trainer']}\n"
         f"Program: {voice_spec['program'] or '—'}\n"
         f"Specialties: {voice_spec['specialties'] or '—'}\n"
         f"Coaching approach: {voice_spec['unique_approach'] or '—'}\n"
-        f"Approved notes:\n{notes_block or '—'}\n\n"
+        f"Coach's approved notes:\n{notes_block or '—'}\n\n"
         f"Workout type: {workout.get('activity_type') or 'unknown'}\n"
-        f"Base feedback:\n{base_text}"
+        "Feedback to rewrite in this coach's voice:\n" + "\n".join(base_lines)
     )
-    engine = _rag_engine()
-    result = engine.answer(
-        prompt,
-        {"activity": workout.get("activity_type")},
-        history=[],
-        trainer_notes=voice_spec["notes"],
-        corrections=[],
-    )
-    return (result.get("answer") or "").strip() or base_text
+    base = _llm_base_url()
+    with httpx.Client(timeout=90) as client:
+        model = os.getenv("LLM_MODEL")
+        if not model:
+            models = client.get(f"{base}/models")
+            models.raise_for_status()
+            model = models.json()["data"][0]["id"]
+        response = client.post(f"{base}/chat/completions", json={
+            "model": model, "temperature": 0.3, "max_tokens": 350,
+            "messages": [{"role": "system", "content": VOICE_SYSTEM}, {"role": "user", "content": prompt}],
+        })
+        response.raise_for_status()
+        text = (response.json()["choices"][0].get("message", {}).get("content") or "").strip()
+    if not text:
+        raise RuntimeError("Local model returned an empty response.")
+    return text
+
+
+@st.cache_data(show_spinner="Writing the draft in your coaching voice…", max_entries=500)
+def _voiced_draft(base_text: str, voice_sig: str, activity_type: str, _voice_spec: dict) -> str:
+    """Cached per (draft, coach profile, activity) so the model runs once per workout, not on every rerun.
+    Failures raise, so they are never cached."""
+    return _rephrase_with_trainer_voice(base_text.splitlines(), _voice_spec, {"activity_type": activity_type})
 
 
 # get recommendation (using recommend.py and analyze.py, rephrased in trainer voice when available)
@@ -158,14 +189,26 @@ def draft_feedback(db_path: str, w: dict, trainer: Optional[str] = None) -> Draf
     if not voice_spec:
         return DraftResult(text=base_text, voice_applied=False)
 
+    voice_sig = hashlib.sha256(json.dumps(voice_spec, sort_keys=True, default=str).encode()).hexdigest()[:12]
+    fail_key = f"voice_failed_{voice_sig}_{hashlib.sha256(base_text.encode()).hexdigest()[:8]}"
+    failed_at = st.session_state.get(fail_key)
+    if failed_at and time.time() - failed_at < VOICE_RETRY_SECONDS:
+        # don't hammer a model that just failed: show the standard draft until the retry window passes
+        return DraftResult(text=base_text, voice_applied=False, voice_failed=True)
     try:
-        rewritten = _rephrase_with_trainer_voice(base_lines, voice_spec, w)
-        if rewritten and rewritten != base_text:
-            return DraftResult(text=rewritten, voice_applied=True)
-        return DraftResult(text=rewritten or base_text, voice_applied=False)
+        rewritten = _voiced_draft(base_text, voice_sig, w.get("activity_type") or "", voice_spec)
+        st.session_state.pop(fail_key, None)
+        return DraftResult(text=rewritten, voice_applied=rewritten != base_text)
     except Exception:
         logging.exception("Failed to rephrase draft feedback for trainer %s", trainer)
-        return DraftResult(text=base_text, voice_applied=False)
+        st.session_state[fail_key] = time.time()
+        return DraftResult(text=base_text, voice_applied=False, voice_failed=True)
+
+
+def _retry_voice() -> None:
+    for k in [k for k in st.session_state if str(k).startswith("voice_failed_")]:
+        del st.session_state[k]
+
 
 # sync new data 
 @st.cache_resource
@@ -1685,9 +1728,8 @@ def render_ai_coach_chat(client_name: str, db_path: Optional[str]):
         ui.html(ui.message_card(ui.coaching_body(item["ai_answer"]), "Relay! AI coach", "", "ai"))
         used = json.loads(item.get("examples_json") or "[]")
         if used:
-            with st.expander(f"Learned from {len(used)} past trainer correction(s)"):
-                for ex in used:
-                    st.write(f"• \"{ex['question']}\" (similarity {ex['similarity']})")
+            # count only: corrections can come from this coach's other clients, so their questions stay private
+            st.caption(f"Shaped by {len(used)} of your coach's past corrections.")
         _show_sources(json.loads(item["sources_json"]))
         if item["edited_answer"]:
             ui.html(ui.message_card(ui.coaching_body(item["edited_answer"]), item["edited_by"] or "Your coach",
@@ -1935,6 +1977,7 @@ def render_trainer_dashboard(trainer_name: str, roster: dict):
 # button to save edited feedback and show next workout
 def _approve_and_advance(trainer_name, client, aid, draft, workout_ids, sel_key, active_key, edit_key):
     save_feedback(client, aid, trainer_name, draft, st.session_state[edit_key])
+    st.session_state.pop(f"{edit_key}_saved", None)
     done = approved_activity_ids(client)
     pending = [i for i in workout_ids if i not in done]
     later = [i for i in pending if workout_ids.index(i) > workout_ids.index(aid)]
@@ -1988,26 +2031,43 @@ HIST_PAGE = 15
 def _history_table_html(rows: List[dict], by_id: dict) -> str:
     def cell(v, suffix=""):
         return "—" if v in (None, "", "None") else f"{v}{suffix}"
-    body = []
+    max_load = max((by_id[r["_id"]]["training_load"] or 0 for r in rows), default=0) or 1
+    body, week = [], None
     for r in rows:
         w = by_id[r["_id"]]
+        d = pd.to_datetime(w["start_time_local"], errors="coerce")
+        wk = (d - pd.Timedelta(days=d.weekday())).normalize() if pd.notna(d) else None
+        if wk is not None and wk != week:
+            week = wk
+            same = [x for x in rows if pd.notna(pd.to_datetime(by_id[x["_id"]]["start_time_local"], errors="coerce"))
+                    and (pd.to_datetime(by_id[x["_id"]]["start_time_local"]) - pd.Timedelta(
+                        days=pd.to_datetime(by_id[x["_id"]]["start_time_local"]).weekday())).normalize() == wk]
+            km = sum((by_id[x["_id"]]["distance_m"] or 0) for x in same) / 1000
+            todo = sum(not x["_reviewed"] for x in same)
+            body.append(f'<tr class="relay-week"><td colspan="8">Week of {wk:%b} {wk.day}'
+                        f'<span>{len(same)} workout{"s" if len(same) != 1 else ""} · {km:,.1f} km'
+                        f'{f" · {todo} to review" if todo else " · all reviewed"}</span></td></tr>')
         chip = ('<span class="relay-chip relay-chip-done">' + ui.icon("check", 14) + 'Reviewed</span>' if r["_reviewed"]
                 else '<span class="relay-chip">' + ui.icon("schedule", 14) + 'Needs review</span>')
         hr = f"{w['avg_hr']:.0f}" if w["avg_hr"] is not None else None
+        load = w["training_load"]
+        load_html = "—" if load is None else (
+            f'<div class="relay-load"><span>{load:.0f}</span>'
+            f'<i style="width:{max(4, load / max_load * 100):.0f}%"></i></div>')
         body.append(
-            "<tr>"
+            f'<tr class="{"" if r["_reviewed"] else "relay-pending"}">'
             f'<td class="relay-td-date">{escape_html(ui.nice_date(w["start_time_local"]))}</td>'
             f'<td><div class="relay-td-act">{ui.sport_badge(w["activity_type"], 30)}{escape_html(r["Type"])}</div></td>'
             f'<td class="num">{escape_html(cell(r["Distance (km)"], " km"))}</td>'
             f'<td class="num">{escape_html(cell(r["Duration"] if r["Duration"] != "—" else None))}</td>'
             f'<td class="num">{escape_html(cell(hr))}</td>'
-            f'<td class="num">{escape_html(cell(r["Load"]))}</td>'
+            f"<td>{load_html}</td>"
             f"<td>{chip}</td>"
             f'<td class="relay-td-muted">{escape_html(ui.nice_date(r["Feedback sent"]) if r["Feedback sent"] else "—")}</td>'
             "</tr>")
     return ('<div class="relay-table-wrap"><table class="relay-table"><thead><tr>'
             '<th>Date</th><th>Activity</th><th class="num">Distance</th><th class="num">Time</th>'
-            '<th class="num">Avg HR</th><th class="num">Load</th><th>Status</th><th>Feedback sent</th>'
+            '<th class="num">Avg HR</th><th>Training load</th><th>Status</th><th>Feedback sent</th>'
             '</tr></thead><tbody>' + "".join(body) + "</tbody></table></div>")
 
 
@@ -2146,14 +2206,30 @@ def render_client_workouts(trainer_name, client, db_path, workouts, pending=0, v
 
     existing = get_feedback(client, aid)
     is_approved = bool(existing and existing.get("status") == "Approved")
+    voice_failed = False
     if is_approved and existing.get("ai_draft"):
         draft = existing["ai_draft"]
     else:
-        draft = draft_feedback(db_path, chosen, trainer=trainer_name).text
+        result = draft_feedback(db_path, chosen, trainer=trainer_name)
+        draft, voice_failed = result.text, result.voice_failed
 
     draft_sig = hashlib.sha256(draft.encode()).hexdigest()[:8]
-    edit_key = f"edit_{client}_{aid}_{draft_sig}"
     initial_text = (existing.get("final_text") if is_approved else None) or draft
+    # One box per workout. Its text is only replaced while the trainer hasn't edited it,
+    # so reruns (or the voiced draft arriving later) never wipe what they typed.
+    edit_key = f"edit_{client}_{aid}"
+    seed_key, saved_key = f"{edit_key}_seed", f"{edit_key}_saved"
+    saved = st.session_state.get(saved_key)  # survives switching pages (Streamlit drops widget state)
+    if edit_key not in st.session_state:
+        st.session_state[edit_key] = saved if saved is not None else initial_text
+    elif saved is None and st.session_state[edit_key] == st.session_state.get(seed_key):
+        st.session_state[edit_key] = initial_text
+    st.session_state[seed_key] = initial_text
+    if voice_failed:
+        c1, c2 = st.columns([5, 1], vertical_alignment="center")
+        c1.caption("Couldn't reach the local AI model, so this is the standard draft, not one in your voice. "
+                   "Check that llama-server is running.")
+        c2.button("Retry", icon=":material/refresh:", key=f"voice_retry_{client}_{aid}", on_click=_retry_voice)
 
     col1, col2 = st.columns(2)
     with col1:
@@ -2162,8 +2238,8 @@ def render_client_workouts(trainer_name, client, db_path, workouts, pending=0, v
                      key=f"orig_{client}_{aid}_{draft_sig}", label_visibility="collapsed")
     with col2:
         trainer_panel_label("Your coaching feedback", "Edit and approve before sending", human=True)
-        st.text_area("Your feedback", value=initial_text, height=150,
-                     key=edit_key, label_visibility="collapsed")
+        st.text_area("Your feedback", height=150, key=edit_key, label_visibility="collapsed",
+                     on_change=lambda: st.session_state.__setitem__(saved_key, st.session_state[edit_key]))
 
     st.button("Approve & Send", type="primary", key=f"save_{client}_{aid}", on_click=_approve_and_advance,
               args=(trainer_name, client, aid, draft, ids, sel_key, active_key, edit_key))

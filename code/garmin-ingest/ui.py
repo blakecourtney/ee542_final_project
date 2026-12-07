@@ -581,8 +581,15 @@ textarea:disabled {{ color: #E4DCFF !important; -webkit-text-fill-color: #E4DCFF
 .relay-table-wrap {{ border-radius: 18px; border: 1px solid var(--line); background: var(--surface); overflow-x: auto; }}
 .relay-table {{ width: 100%; border-collapse: collapse; font-size: .93rem; border: 0 !important; margin: 0 !important; }}
 .relay-table th, .relay-table td {{ border-left: 0 !important; border-right: 0 !important; border-top: 0 !important; }}
-.relay-table th {{ text-align: left; font-weight: 600; color: var(--muted); font-size: .8rem; padding: 12px 14px;
-  background: #221A45; border-bottom: 1px solid var(--line); white-space: nowrap; }}
+.relay-table th {{ text-align: left; font-weight: 700; color: #3D2F7A !important; font-size: .8rem; padding: 12px 14px;
+  background: var(--lilac) !important; border-bottom: 0 !important; white-space: nowrap; }}
+.relay-week td {{ background: #241B4A !important; color: var(--text) !important; font-family: var(--display); font-weight: 700;
+  font-size: .9rem; padding: 9px 14px !important; }}
+.relay-week td span {{ font-family: 'Source Sans Pro', sans-serif; font-weight: 400; color: var(--muted); margin-left: 12px; font-size: .84rem; }}
+.relay-pending td:first-child {{ box-shadow: inset 3px 0 0 #FBBF24; }}
+.relay-load {{ display: flex; align-items: center; gap: 8px; min-width: 110px; }}
+.relay-load span {{ width: 30px; text-align: right; font-variant-numeric: tabular-nums; }}
+.relay-load i {{ display: block; height: 6px; border-radius: 3px; background: linear-gradient(90deg, #FB923C, #FBBF24); max-width: 70px; }}
 .relay-table td {{ padding: 10px 14px; color: var(--text); border-bottom: 1px solid #3A2D6B66; white-space: nowrap; }}
 .relay-table tr:last-child td {{ border-bottom: 0; }}
 .relay-table tbody tr:hover td {{ background: #7C4DFF14; }}
