@@ -143,10 +143,12 @@ def recent_sessions(conn, day: str, limit: int = 7) -> list[dict]:
         })
     return sessions
 
-def get_athlete_context(as_of: datetime | None = None, db_path=DEFAULT_DB_PATH) -> dict:
-    """Summary of the athlete's recent training and recovery, for the chatbot."""
+def get_athlete_context(as_of: datetime | None = None, db_path=None) -> dict:
+    """Summary of the athlete's recent training and recovery, for the chatbot.
+
+    db_path defaults to this module's DB_PATH, read at call time (not frozen at import)."""
     day = (as_of or datetime.now()).date().isoformat()
-    conn = connect(str(db_path))
+    conn = connect(str(db_path or DB_PATH))
     try:
         return {
             "as_of": day,

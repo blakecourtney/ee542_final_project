@@ -59,10 +59,13 @@ def sync_health(client, conn) -> int:
         start = end + timedelta(days=1)          # the day after this chunk's end
     return len(days)
 
-def run_sync(full: bool = False, db_path=DEFAULT_DB_PATH) -> dict:
-    """Sync activities and daily health."""
+def run_sync(full: bool = False, db_path=None) -> dict:
+    """Sync activities and daily health into db_path (default: this module's DB_PATH, read at call time).
+
+    A default of DB_PATH in the signature would be frozen when the module loads, so every client's
+    sync would land in the same database."""
     client = make_client()
-    conn = connect(str(db_path))
+    conn = connect(str(db_path or DB_PATH))
     try:
         activities = sync_summaries(client, conn, full=full)
         days = sync_health(client, conn)

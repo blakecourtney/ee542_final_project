@@ -230,7 +230,7 @@ def sync_client_data(client: str, locks: Optional[dict] = None) -> Optional[str]
     try:
         import garmin_ingest.sync as sync_mod
         with _db_path_override(sync_mod, db_path, "sync", locks), _garmin_key_override(get_garmin_key(client)):
-            result = sync_mod.run_sync()
+            result = sync_mod.run_sync(db_path=db_path)
         get_workouts.clear()  
         return (f"Synced: {result['activities_written']} new activities.")
     except Exception:
@@ -998,7 +998,7 @@ def load_context(client: str, workout: dict) -> Optional[dict]:
         as_of = None
     try:
         with _db_path_override(context_mod, db_path, "context"):
-            return context_mod.get_athlete_context(as_of=as_of)
+            return context_mod.get_athlete_context(as_of=as_of, db_path=db_path)
     except Exception:
         logging.exception("Could not load athlete context for %s", client)
         return None

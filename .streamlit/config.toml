@@ -1,7 +1,8 @@
+# Relay! always runs in its dark theme, whatever the viewer's system setting is.
 [theme]
 base = "dark"
-primaryColor = "#A78BFA"
-backgroundColor = "#101323"
-secondaryBackgroundColor = "#1B2035"
-textColor = "#F3F1FA"
-font = "sans serif"
+primaryColor = "#8B5CF6"
+backgroundColor = "#0F0B22"
+secondaryBackgroundColor = "#1B1538"
+textColor = "#F5F1FF"
+borderColor = "#3A2D6B"
