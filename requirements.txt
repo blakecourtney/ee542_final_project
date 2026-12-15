@@ -6,6 +6,7 @@ fitdecode>=0.10
 # Web portal
 streamlit>=1.40         # segmented controls + icons used by the new UI
 pandas>=2.0
+cryptography>=42.0      # encrypted client Garmin API keys in the portal
 
 # RAG chatbot
 sentence-transformers>=3.0,<6
